@@ -20,7 +20,7 @@ This module provides functions for handling failover operations in IBM Cloud VPC
 """
 from http.client import HTTPConnection, HTTPSConnection
 from importlib.metadata import version as v
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 from json import dumps, loads
 from os import environ as env
 from re import search
@@ -81,6 +81,7 @@ class HAFailOver():
     METADATA_VNI_PATH = "/metadata/v1/virtual_network_interfaces"
     API_VERSION = "2026-06-01"
     apikey = None
+    iam_token = ""
     vpc_url = ""
     vpc_id = ""
     table_id = ""
@@ -370,17 +371,50 @@ class HAFailOver():
     def get_token(self) -> str:
         """Get authentication token for IBM Cloud API.
 
+        Precedence: iam_token, then apikey, then the trusted profile.
+
         Returns:
             str: Bearer token for API authentication
 
         Raises:
-            ApiException: If token cannot be retrieved from either API key or trusted profile
+            ApiException: If token cannot be retrieved from the IAM token, API key or trusted profile
         """
-        if self.apikey is not None:
+        if self.iam_token:
+            self.logger("------iam token path")
+            return self._get_token_from_iam_token()
+        if self.apikey:
             self.logger("------apikey path")
             return self._get_token_from_apikey()
         self.logger("------trusted profile path")
         return self._get_token_from_tp()
+
+    def _get_token_from_iam_token(self) -> str:
+        """Get the bearer token from the iam_token parameter.
+
+        The parameter is either the token itself or '@/path/to/file'. A file is
+        read on every call, so a caller can refresh it while this process runs.
+        The token is never logged.
+
+        Returns:
+            str: Bearer token
+
+        Raises:
+            ApiException: If the file cannot be read or the token is empty
+        """
+        token = self.iam_token
+        if token.startswith("@"):
+            path = token[1:]
+            try:
+                with open(path, encoding="utf-8") as token_file:
+                    token = token_file.read()
+            except OSError as e:
+                raise ApiException(f"Cannot read iam_token file '{path}': {e}") from e
+        token = token.strip()
+        if not token:
+            raise ApiException("iam_token is empty")
+        if token.lower().startswith("bearer "):
+            return f"Bearer {token[7:].strip()}"
+        return f"Bearer {token}"
 
     def _get_token_from_tp(self) -> str:
         """Get token from trusted profile.
@@ -656,6 +690,65 @@ class HAFailOver():
         """
         if self.DEBUG:
             print(message, file=stderr)
+
+    @staticmethod
+    def _normalize_ip(address: str) -> str:
+        """Return the canonical form of an IP address.
+
+        Raises:
+            ApiException: If address is not a valid IP address
+        """
+        try:
+            return str(ip_address(address.strip()))
+        except ValueError as e:
+            raise ApiException(f"Invalid IP address '{address}'") from e
+
+    def get_zone_from_map(self, zone_map: str, required: bool = True) -> str:
+        """Get the zone of this node from a zone map.
+
+        The map is 'ip1:zone1;ip2:zone2'. Its keys must be ext_ip_1 and/or ext_ip_2.
+        The entry used is the one for local_ip, so both nodes can share one map.
+        The whole map is validated, whether or not an entry is used.
+
+        Args:
+            zone_map (str): Map of node IP address to zone name
+            required (bool, optional): Raise if this node has no entry. Defaults to True.
+
+        Returns:
+            str: Zone of this node, or "" if it has no entry and required is False
+
+        Raises:
+            ApiException: If the map is malformed, has a key that is not ext_ip_1
+                or ext_ip_2, or has no entry for this node and required is True
+        """
+        zones: dict[str, str] = {}
+        for entry in zone_map.split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            key, separator, zone = entry.rpartition(":")
+            key, zone = key.strip(), zone.strip()
+            if not separator or not key or not zone:
+                raise ApiException(f"Malformed zone_map entry '{entry}', expected 'ip:zone'")
+            key = self._normalize_ip(key)
+            if key in zones:
+                raise ApiException(f"Duplicate zone_map entry for {key}")
+            zones[key] = zone
+        if not zones:
+            raise ApiException("zone_map has no entries")
+
+        allowed = {self._normalize_ip(ip) for ip in (self.ext_ip_1, self.ext_ip_2) if ip}
+        for key in zones:
+            if key not in allowed:
+                raise ApiException(f"zone_map key {key} is neither ext_ip_1 nor ext_ip_2")
+
+        if self.local_ip and self._normalize_ip(self.local_ip) in zones:
+            return zones[self._normalize_ip(self.local_ip)]
+        if required:
+            raise ApiException(
+                "zone_map has no entry for this node; "
+                f"local IP is '{self.local_ip}', ext_ip_1 or ext_ip_2 must be assigned to this host")
+        return ""
 
     def set_local_ip(self) -> None:
         """Set local_ip to whichever of ext_ip_1 / ext_ip_2 is assigned to this host.
@@ -1414,7 +1507,18 @@ def fail_over_get_attached_fip(api_key: str) -> Tuple[Optional[str], Optional[st
             return attached_fip_id, attached_fip_ip
     return None , None
 
-def fail_over_cr_vip(cmd: str, vpc_url: str, ext_ip_1: str, ext_ip_2: str, api_key: str = "", interface_name: str = "", vip_addresses: str = "") -> str:
+def fail_over_cr_vip(
+    cmd: str,
+    vpc_url: str,
+    ext_ip_1: str,
+    ext_ip_2: str,
+    api_key: str = "",
+    interface_name: str = "",
+    vip_addresses: str = "",
+    iam_token: str = "",
+    vpc_id: str = "",
+    zone_map: str = "",
+) -> str:
     """Execute custom route VIP failover.
 
     Args:
@@ -1425,26 +1529,42 @@ def fail_over_cr_vip(cmd: str, vpc_url: str, ext_ip_1: str, ext_ip_2: str, api_k
         api_key (str, optional): IBM Cloud API key. Defaults to "".
         interface_name (str, optional): Local network interface to assign vip_addresses to. Defaults to "".
         vip_addresses (str, optional): Comma-separated VIP addresses to assign locally. Defaults to "".
+        iam_token (str, optional): IAM access token, or '@/path/to/file' holding one, for hosts
+            without the VPC instance metadata service. A file is re-read on every request.
+            Takes precedence over api_key. Defaults to "".
+        vpc_id (str, optional): ID of the VPC that owns the routing tables. Read from the
+            instance metadata when empty. Defaults to "".
+        zone_map (str, optional): Zone of each node, as 'ip1:zone1;ip2:zone2'. The keys must
+            be ext_ip_1 and/or ext_ip_2, and the entry for this node is used. The zone is read
+            from the instance metadata when empty. Defaults to "".
 
     Returns:
         str: Next hop IP address
 
     Raises:
-        ApiException: If there is an error during the failover operation or accessing metadata
+        ApiException: If there is an error during the failover operation or accessing metadata,
+            or if zone_map is malformed
     """
     ha_fail_over = HAFailOver()
     ha_fail_over.vpc_url = vpc_url
     ha_fail_over.ext_ip_2 = ext_ip_2
     ha_fail_over.ext_ip_1 = ext_ip_1
     ha_fail_over.apikey = api_key
+    ha_fail_over.iam_token = iam_token
     ha_fail_over.interface_name = interface_name
     ha_fail_over.vip_addresses = [v.strip() for v in vip_addresses.split(',') if v.strip()]
     ha_fail_over.set_local_ip()
-    instance_metadata = ha_fail_over.get_instance_metadata()
-    if "vpc" in instance_metadata:
-        ha_fail_over.vpc_id = instance_metadata["vpc"]["id"]
-    if "zone" in instance_metadata:
-        ha_fail_over.vsi_local_az = instance_metadata["zone"]["name"]
+    if vpc_id:
+        ha_fail_over.vpc_id = vpc_id
+    if zone_map:
+        # The zone is only used when a route is moved, which only SET does.
+        ha_fail_over.vsi_local_az = ha_fail_over.get_zone_from_map(zone_map, required=cmd == "SET")
+    if not vpc_id or not zone_map:
+        instance_metadata = ha_fail_over.get_instance_metadata()
+        if not vpc_id and "vpc" in instance_metadata:
+            ha_fail_over.vpc_id = instance_metadata["vpc"]["id"]
+        if not zone_map and "zone" in instance_metadata:
+            ha_fail_over.vsi_local_az = instance_metadata["zone"]["name"]
 
     next_hop = ha_fail_over.update_vpc_routing_table_route(cmd)
     return next_hop

@@ -31,6 +31,7 @@ The module provides essential functions to manage IBM Cloud VPC failover scenari
 - [Instance Metadata Service enabled](https://cloud.ibm.com/docs/vpc?topic=vpc-imd-configure-service&interface=ui) on both VSIs in the active/passive pair.
 - Pacemaker installed and configured on the active/passive cluster nodes.
 - IAM authentication: either a [Trusted Profile](https://cloud.ibm.com/docs/vpc?topic=vpc-imd-trusted-profile-metadata&interface=ui) linked to the VSI (recommended, no key stored on host) or an [IBM Cloud API key](https://cloud.ibm.com/docs/account?topic=account-userapikey&interface=ui).
+- For `fail_over_cr_vip` on a host that has no VPC instance metadata service (for example a Power Virtual Server LPAR), the Instance Metadata Service and Trusted Profile above are not needed. Pass `iam_token`, `vpc_id` and `zone_map` instead (see [`fail_over_cr_vip`](#fail_over_cr_vip)).
 
 ## Installation
 
@@ -66,6 +67,20 @@ active_ip = fail_over_cr_vip(
 print(active_ip)
 ```
 
+On a host without the VPC instance metadata service, supply the token, VPC and zones:
+
+```python
+active_ip = fail_over_cr_vip(
+    cmd='SET',
+    vpc_url='IBM Cloud VPC regional URL',
+    ext_ip_1='10.240.0.4',
+    ext_ip_2='10.240.64.4',
+    iam_token='@/var/run/token',                              # IAM token, or @file
+    vpc_id='r006-...',                                        # VPC with the routing tables
+    zone_map='10.240.0.4:us-south-1;10.240.64.4:us-south-2',  # zone of each node
+)
+```
+
 **Parameters:**
 
 | Parameter        | Type | Description                                                                                                                |
@@ -77,6 +92,13 @@ print(active_ip)
 | `api_key`        | str  | Optional: IBM Cloud API key (defaults to "").                                                                              |
 | `interface_name` | str  | Optional: Local network interface to assign vip_addresses to (defaults to "").                                             |
 | `vip_addresses`  | str  | Optional: Comma-separated VIP addresses to assign locally (defaults to "").                                                |
+| `iam_token`      | str  | Optional: IAM access token, or `@/path/to/file` holding one. A file is re-read on every request. Takes precedence over `api_key` (defaults to ""). |
+| `vpc_id`         | str  | Optional: ID of the VPC that owns the routing tables. Read from the instance metadata when empty (defaults to "").         |
+| `zone_map`       | str  | Optional: Zone of each node as `ip1:zone1;ip2:zone2`. Keys must be `ext_ip_1` and/or `ext_ip_2`; this node uses the entry for its own IP. Read from the instance metadata when empty (defaults to ""). |
+
+**Authentication order:** `iam_token`, then `api_key`, then the trusted profile of the instance metadata service.
+
+**`zone_map`:** `GET` and `UNSET` never move a route, so they do not need an entry for this node. `SET` does, and raises `ApiException` if this host owns neither `ext_ip_1` nor `ext_ip_2`. Every call rejects a malformed map: an entry that is not `ip:zone`, a key that is not a valid IP address, a duplicate key, or a key that is neither `ext_ip_1` nor `ext_ip_2`.
 
 **Returns:**
 
