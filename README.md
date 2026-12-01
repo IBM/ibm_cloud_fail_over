@@ -31,7 +31,7 @@ The module provides essential functions to manage IBM Cloud VPC failover scenari
 - [Instance Metadata Service enabled](https://cloud.ibm.com/docs/vpc?topic=vpc-imd-configure-service&interface=ui) on both VSIs in the active/passive pair.
 - Pacemaker installed and configured on the active/passive cluster nodes.
 - IAM authentication: either a [Trusted Profile](https://cloud.ibm.com/docs/vpc?topic=vpc-imd-trusted-profile-metadata&interface=ui) linked to the VSI (recommended, no key stored on host) or an [IBM Cloud API key](https://cloud.ibm.com/docs/account?topic=account-userapikey&interface=ui).
-- For `fail_over_cr_vip` on a host that has no VPC instance metadata service (for example a Power Virtual Server LPAR), the Instance Metadata Service and Trusted Profile above are not needed. Pass `iam_token`, `vpc_id` and `zone_map` instead (see [`fail_over_cr_vip`](#fail_over_cr_vip)).
+- For `fail_over_cr_vip` on a host that has no VPC instance metadata service (for example a Power Virtual Server LPAR), the Instance Metadata Service and Trusted Profile above are not needed. Pass `iam_token`, `vpc_id` and `zone_map` instead (see [`fail_over_cr_vip`](#fail_over_cr_vip)). On Power Virtual Server this library does not contact the Power metadata service: the caller does, and passes the resulting token (see [Power Virtual Server](#power-virtual-server)).
 
 ## Installation
 
@@ -80,6 +80,18 @@ active_ip = fail_over_cr_vip(
     zone_map='10.240.0.4:us-south-1;10.240.64.4:us-south-2',  # zone of each node
 )
 ```
+
+##### Power Virtual Server
+
+On Power Virtual Server this library does **not** connect to the Power metadata service. It assumes the caller (for example a Pacemaker resource agent or a wrapper script) does that, and passes the result as `iam_token`:
+
+1. The caller connects to the Power metadata service and extracts the identity token of the trusted profile linked to the instance.
+2. The caller exchanges that identity token for an IAM access token of the trusted profile.
+3. The caller passes the IAM access token as `iam_token`, either directly or as `@/path/to/file`.
+
+The library uses the value only as a bearer token for the VPC API. It does not accept a raw identity token, which the VPC API rejects, and it does not refresh the token. IAM access tokens are short lived, so when a long-running process calls this function repeatedly, use the `@/path/to/file` form and have the caller rewrite the file before the token expires. The file is re-read on every request.
+
+The caller also supplies `vpc_id` and `zone_map`, because there is no VPC instance metadata to read them from. The Power host's `ext_ip_1` or `ext_ip_2` must be assigned to it, so the library can pick its entry from `zone_map`. The Power metadata service endpoints and the token exchange are not part of this library; see the IBM Cloud documentation for Power Virtual Server trusted profiles.
 
 **Parameters:**
 
