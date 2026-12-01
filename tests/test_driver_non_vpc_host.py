@@ -9,6 +9,7 @@ Usage:
 
 This file must stay valid on Python 3.9: no 'X | Y' type unions, no 'match'.
 """
+import inspect
 import json
 import os
 import subprocess
@@ -318,6 +319,103 @@ class TestFailOverCrVip(Base):
         with mock.patch.object(lib, "HAFailOver", side_effect=spy):
             self.cr_vip("GET", iam_token="tok", vpc_id="v", zone_map=ZONE_MAP)
         self.assertEqual(created[0].iam_token, "tok")
+
+
+class TestBackwardCompatibility(Base):
+    """The new parameters are optional: existing callers must keep working.
+
+    The resource agent ibm-cloud-vpc-cr-vip calls fail_over_cr_vip with seven
+    positional arguments and nothing else. These tests call it exactly like that.
+    """
+
+    OLD_ARGS = ("https://us-south.iaas.cloud.ibm.com", EXT_IP_1, EXT_IP_2,
+                "key", "eth0", "192.168.100.1")
+
+    def old_call(self, cmd, *args):
+        """Call the way the agent does: positional only, no new parameters."""
+        return lib.fail_over_cr_vip(cmd, *(args or self.OLD_ARGS))
+
+    def test_new_parameters_are_optional_with_empty_defaults(self):
+        params = inspect.signature(lib.fail_over_cr_vip).parameters
+        for name in ("iam_token", "vpc_id", "zone_map"):
+            with self.subTest(name):
+                self.assertIn(name, params)
+                self.assertEqual(params[name].default, "")
+
+    def test_only_the_original_parameters_are_required(self):
+        required = [name for name, p in inspect.signature(lib.fail_over_cr_vip).parameters.items()
+                    if p.default is inspect.Parameter.empty]
+        self.assertEqual(required, ["cmd", "vpc_url", "ext_ip_1", "ext_ip_2"])
+
+    def test_original_positional_order_is_unchanged(self):
+        # New parameters were appended, so existing positional calls keep their meaning.
+        names = list(inspect.signature(lib.fail_over_cr_vip).parameters)
+        self.assertEqual(names[:7], ["cmd", "vpc_url", "ext_ip_1", "ext_ip_2",
+                                     "api_key", "interface_name", "vip_addresses"])
+        self.assertEqual(names[7:], ["iam_token", "vpc_id", "zone_map"])
+
+    def test_minimal_call_without_optional_parameters(self):
+        # Even api_key, interface_name and vip_addresses may be left out.
+        self.as_node(EXT_IP_1)
+        self.cloud.route_next_hop = EXT_IP_2
+        self.cloud.route_zone = METADATA["zone"]["name"]
+        lib.fail_over_cr_vip("SET", VPC_URL, EXT_IP_1, EXT_IP_2)
+        self.assertEqual(len(self.cloud.of("PATCH")), 1)
+
+    def test_get_set_and_unset_work_without_the_new_parameters(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.route_next_hop = EXT_IP_2
+        self.cloud.route_zone = METADATA["zone"]["name"]
+        self.assertEqual(self.old_call("GET"), EXT_IP_2)
+        self.assertEqual(self.old_call("SET"), EXT_IP_1)
+        self.assertEqual(len(self.cloud.of("PATCH")), 1)
+        self.assertEqual(self.old_call("UNSET"), "")
+
+    def test_vpc_and_zone_still_come_from_metadata(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.route_next_hop = EXT_IP_2
+        self.cloud.route_zone = "zone-meta"
+        self.old_call("SET")
+        self.metadata.assert_called_once()
+        self.assertEqual({v for v in self.cloud.vpc_ids if v}, {"vpc-meta"})
+        # The route is already in the metadata zone, so it is patched, not recreated.
+        self.assertEqual(len(self.cloud.of("PATCH")), 1)
+        self.assertEqual(self.cloud.of("DELETE"), [])
+
+    def test_route_in_another_zone_is_recreated_in_the_metadata_zone(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.route_next_hop = EXT_IP_2
+        self.cloud.route_zone = "other-zone"
+        self.old_call("SET")
+        created = json.loads(self.cloud.of("POST")[0][2])
+        self.assertEqual(created["zone"], {"name": "zone-meta"})
+
+    def test_host_owning_neither_address_still_toggles(self):
+        # No zone_map, so no "local node" is required: the old toggle still works.
+        self.cloud.route_next_hop = EXT_IP_1
+        self.cloud.route_zone = METADATA["zone"]["name"]
+        self.old_call("SET")
+        patched = json.loads(self.cloud.of("PATCH")[0][2])
+        self.assertEqual(patched["next_hop"], {"address": EXT_IP_2})
+
+    def test_token_still_comes_from_api_key_then_trusted_profile(self):
+        # Without iam_token the earlier order is unchanged.
+        h = lib.HAFailOver()
+        h.apikey = "key"
+        with mock.patch.object(lib.HAFailOver, "_get_token_from_apikey",
+                               return_value="Bearer k") as apikey_path:
+            self.assertEqual(h.get_token(), "Bearer k")
+        apikey_path.assert_called_once()
+
+        h = lib.HAFailOver()
+        h.apikey = None
+        with mock.patch.object(lib.HAFailOver, "_get_token_from_tp",
+                               return_value="Bearer tp") as tp_path:
+            self.assertEqual(h.get_token(), "Bearer tp")
+        tp_path.assert_called_once()
+
+    def test_handler_defaults_leave_iam_token_unset(self):
+        self.assertEqual(lib.HAFailOver().iam_token, "")
 
 
 if __name__ == "__main__":
