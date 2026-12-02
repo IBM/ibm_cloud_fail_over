@@ -413,7 +413,7 @@ class HAFailOver():
         if not token:
             raise ApiException("iam_token is empty")
         if token.lower().startswith("bearer "):
-            return f"Bearer {token[7:].strip()}"
+            token = token[7:].strip()
         return f"Bearer {token}"
 
     def _get_token_from_tp(self) -> str:
