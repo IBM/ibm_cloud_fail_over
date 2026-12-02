@@ -695,6 +695,11 @@ class HAFailOver():
     def _normalize_ip(address: str) -> str:
         """Return the canonical form of an IP address.
 
+        Args:
+            address (str): IP address string to normalize
+
+        Returns:
+            str: Canonical form of the IP address
         Raises:
             ApiException: If address is not a valid IP address
         """
