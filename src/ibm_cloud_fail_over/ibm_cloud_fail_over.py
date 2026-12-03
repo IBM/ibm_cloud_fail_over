@@ -67,10 +67,7 @@ class HAFailOver():
     This class provides methods for handling failover operations in IBM Cloud VPC.
     """
     API_KEY = "API_KEY"
-    VPC_ID = "VPC_ID"
-    VPC_URL = "VPC_URL"
-    ZONE = "ZONE"
-    VSI_LOCAL_AZ = "VSI_LOCAL_AZ"
+    DEBUG = "DEBUG"
     EXT_IP_1 = "EXT_IP_1"
     EXT_IP_2 = "EXT_IP_2"
     METADATA_VERSION = "2022-03-01"
@@ -80,7 +77,13 @@ class HAFailOver():
     METADATA_INSTACE_NETWORK_INT_PATH = "/metadata/v1/instance/network_interfaces"
     METADATA_VNI_PATH = "/metadata/v1/virtual_network_interfaces"
     API_VERSION = "2026-06-01"
+    VPC_ID = "VPC_ID"
+    VPC_URL = "VPC_URL"
+    VSI_LOCAL_AZ = "VSI_LOCAL_AZ"
+    ZONE = "ZONE"
+
     apikey = None
+    debug = False
     iam_token = ""
     vpc_url = ""
     vpc_id = ""
@@ -95,16 +98,84 @@ class HAFailOver():
     local_ip = ""
     interface_name = ""
     vip_addresses: list[str] = []
-    DEBUG = False
-    #DEBUG = True
 
-    def __init__(self) -> None:
-        """Initialize the HAFailOver instance."""
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        debug: Optional[bool] = None,
+        ext_ip_1: Optional[str] = None,
+        ext_ip_2: Optional[str] = None,
+        iam_token: Optional[str] = None,
+        interface_name: Optional[str] = None,
+        vip_addresses: Optional[list[str]] = None,
+        vpc_id: Optional[str] = None,
+        vpc_url: Optional[str] = None,
+        vsi_local_az: Optional[str] = None
+    ) -> None:
+        """Initialize the HAFailOver instance.
+
+        All parameters are optional and will fall back to environment variables if not provided.
+        Constructor parameters take precedence over environment variables.
+
+        Args:
+            api_key: IBM Cloud API key (env: API_KEY)
+            debug: Enable debug logging (env: DEBUG, default: False)
+            ext_ip_1: IP address of first VSI (env: EXT_IP_1)
+            ext_ip_2: IP address of second VSI (env: EXT_IP_2)
+            iam_token: IAM access token or '@/path/to/file' holding one. A file is re-read
+                on every request. Takes precedence over api_key.
+            interface_name: Network interface name for VIP addresses
+            vip_addresses: List of VIP addresses to assign locally
+            vpc_id: VPC ID (env: VPC_ID). Read from instance metadata when empty.
+            vpc_url: IBM Cloud VPC regional URL (env: VPC_URL)
+            vsi_local_az: Local availability zone (env: VSI_LOCAL_AZ). Read from instance
+                metadata when empty.
+
+        Note:
+            vpc_url is optional but required for most operations. If not provided via parameter
+            or environment variable, operations that require VPC API access will fail.
+        """
+        self.debug = debug if debug is not None else env.get(self.DEBUG, 'false').lower() in ('true', '1', 'yes', 'on')
+
         self.logger("--------Constructor---------")
         self.logger(f"--------Version: {v('ibm_cloud_fail_over')}")
-        if self.apikey is None:
-            self.logger("--------_parse_config")
-            self._parse_config()
+        self.logger(f"--------DEBUG Mode: {self.debug}")
+
+        # Set instance variables from parameters or environment variables
+        # Parameters take precedence over environment variables
+        self.apikey = api_key if api_key is not None else env.get(self.API_KEY)
+        self.ext_ip_1 = ext_ip_1 if ext_ip_1 is not None else env.get(self.EXT_IP_1, "")
+        self.ext_ip_2 = ext_ip_2 if ext_ip_2 is not None else env.get(self.EXT_IP_2, "")
+        self.iam_token = iam_token if iam_token is not None else ""
+        self.interface_name = interface_name if interface_name is not None else ""
+        self.vip_addresses = vip_addresses if vip_addresses is not None else []
+        self.vpc_id = vpc_id if vpc_id is not None else env.get(self.VPC_ID, "")
+        self.vpc_url = vpc_url if vpc_url is not None else env.get(self.VPC_URL, "")
+        self.vsi_local_az = vsi_local_az if vsi_local_az is not None else env.get(self.VSI_LOCAL_AZ, "")
+
+        # Initialize other instance variables
+        self.table_id = ""
+        self.route_id = ""
+        self.zone = ""
+        self.next_hop_vsi = ""
+        self.update_next_hop_vsi = ""
+        self.local_ip = ""
+
+        self.logger("Configuration loaded:")
+        if self.vpc_url:
+            self.logger(f"VPC_URL: {self.vpc_url}")
+
+        if self.vpc_id:
+            self.logger(f"VPC_ID: {self.vpc_id}")
+
+        if self.vsi_local_az:
+            self.logger(f"VSI Local AZ: {self.vsi_local_az}")
+
+        if self.ext_ip_1:
+            self.logger(f"External IP 1: {self.ext_ip_1}")
+
+        if self.ext_ip_2:
+            self.logger(f"External IP 2: {self.ext_ip_2}")
 
     def _make_api_request(self, method: str, path: str, headers: Optional[dict] = None, body: Optional[str] = None) -> dict:
         """Make an API request to the VPC API.
@@ -631,64 +702,13 @@ class HAFailOver():
             self.logger(f"Failed to connect to {ip}:{port}: {e}")
         return False
 
-    def _parameter_exception(self, missing_parameter: str) -> None:
-        """Raise an exception for missing parameter.
-
-        Args:
-            missing_parameter (str): Description of the missing parameter
-
-        Raises:
-            ApiException: Always raises exception for missing parameter
-        """
-        raise ApiException("Please!!! provide " + missing_parameter)
-
-    def _parse_config(self) -> None:
-        """Parse configuration from environment variables.
-
-        Logs errors if VPC_URL is missing but does not raise exceptions.
-        Sets instance variables from environment: apikey, vpc_id, vpc_url, vsi_local_az, ext_ip_1, ext_ip_2.
-        """
-
-        try:
-            self.logger("Parsing configuration from environment variables")
-            if self.API_KEY in env:
-                self.apikey = env[self.API_KEY]
-
-            if self.VPC_ID in env:
-                self.vpc_id = env[self.VPC_ID]
-                self.vpc_id = env[self.VPC_ID]
-                self.logger(self.VPC_ID + ": " + self.vpc_id)
-
-            if self.VPC_URL in env:
-                self.vpc_url = env[self.VPC_URL]
-                self.logger(self.VPC_URL + ": " + self.vpc_url)
-            else:
-                self._parameter_exception(self.VPC_URL)
-
-            if self.VSI_LOCAL_AZ in env:
-                self.vsi_local_az = env[self.VSI_LOCAL_AZ]
-                self.logger("VSI Local AZ: " + self.vsi_local_az)
-            else:
-                self.vsi_local_az = ""
-
-            if self.EXT_IP_1 in env:
-                self.ext_ip_1 = env[self.EXT_IP_1]
-                self.logger("External IP 1: " + self.ext_ip_1)
-
-            if self.EXT_IP_2 in env:
-                self.ext_ip_2 = env[self.EXT_IP_2]
-                self.logger("External IP 1: " + self.ext_ip_2)
-
-        except ApiException as e:
-            self.logger(str(e))
-
     def logger(self, message: str) -> None:
-        """Log a message if DEBUG is enabled.
+        """Log a message if debug mode is enabled.
 
         Args:
             message (str): Message to log
         """
-        if self.DEBUG:
+        if self.debug:
             print(message, file=stderr)
 
     @staticmethod
@@ -1299,9 +1319,10 @@ def get_next_hop_for_par(range_id: str, vpc_url: str = "", api_key: str = "",
     Raises:
         ApiException: If there is an error getting the next hop
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        vpc_url=vpc_url
+    )
 
     # Get instance metadata to set VPC ID
     instance_metadata = ha_fail_over.get_instance_metadata()
@@ -1330,11 +1351,12 @@ def fail_over_public_address_range(range_id: str, vpc_url: str = "", api_key: st
     Raises:
         ApiException: If VPC ID cannot be retrieved, required parameters are missing, or there is an error updating the range
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
-    ha_fail_over.ext_ip_1 = nexthop_ip_1
-    ha_fail_over.ext_ip_2 = nexthop_ip_2
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        ext_ip_1=nexthop_ip_1,
+        ext_ip_2=nexthop_ip_2,
+        vpc_url=vpc_url
+    )
     ha_fail_over.set_local_ip()
 
     # Get instance metadata to set VSI local AZ and VPC ID
@@ -1383,9 +1405,10 @@ def fail_over_check_par_zone_compatibility(
     Raises:
         ApiException: If there is an error checking zone compatibility
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        vpc_url=vpc_url
+    )
 
     instance_metadata = ha_fail_over.get_instance_metadata()
     if "zone" in instance_metadata:
@@ -1445,9 +1468,10 @@ def fail_over_floating_ip_stop(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_i
     Raises:
         ApiException: If there is an error removing the floating IP or accessing metadata
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        vpc_url=vpc_url
+    )
     vni_metadata = ha_fail_over.get_vni_metadata()
     if "virtual_network_interfaces" in vni_metadata:
         for vni in vni_metadata["virtual_network_interfaces"]:
@@ -1472,9 +1496,10 @@ def fail_over_floating_ip_start(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_
     Raises:
         ApiException: If there is an error attaching the floating IP or accessing metadata
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        vpc_url=vpc_url
+    )
 
     # Get VNI metadata directly since we don't use instance metadata
     vni_metadata = ha_fail_over.get_vni_metadata()
@@ -1502,8 +1527,9 @@ def fail_over_get_attached_fip(api_key: str) -> Tuple[Optional[str], Optional[st
     Raises:
         ApiException: If there is an error accessing instance metadata
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key
+    )
     instance_metadata = ha_fail_over.get_instance_interface_metadata()
     for net_i in instance_metadata["network_interfaces"]:
         for floating_ips in net_i["floating_ips"]:
@@ -1550,17 +1576,17 @@ def fail_over_cr_vip(
         ApiException: If there is an error during the failover operation or accessing metadata,
             or if zone_map is malformed
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.ext_ip_2 = ext_ip_2
-    ha_fail_over.ext_ip_1 = ext_ip_1
-    ha_fail_over.apikey = api_key
-    ha_fail_over.iam_token = iam_token
-    ha_fail_over.interface_name = interface_name
-    ha_fail_over.vip_addresses = [v.strip() for v in vip_addresses.split(',') if v.strip()]
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        ext_ip_1=ext_ip_1,
+        ext_ip_2=ext_ip_2,
+        iam_token=iam_token,
+        interface_name=interface_name,
+        vip_addresses=[v.strip() for v in vip_addresses.split(',') if v.strip()],
+        vpc_id=vpc_id,
+        vpc_url=vpc_url
+    )
     ha_fail_over.set_local_ip()
-    if vpc_id:
-        ha_fail_over.vpc_id = vpc_id
     if zone_map:
         # The zone is only used when a route is moved, which only SET does.
         ha_fail_over.vsi_local_az = ha_fail_over.get_zone_from_map(zone_map, required=cmd == "SET")
@@ -1588,9 +1614,10 @@ def fail_over_check_next_hop_internet_ingress(next_hop_ip: str, vpc_url: str = "
     Raises:
         ApiException: If there is an error checking the routing tables
     """
-    ha_fail_over = HAFailOver()
-    ha_fail_over.vpc_url = vpc_url
-    ha_fail_over.apikey = api_key
+    ha_fail_over = HAFailOver(
+        api_key=api_key,
+        vpc_url=vpc_url
+    )
 
     # Get instance metadata to set VPC ID
     instance_metadata = ha_fail_over.get_instance_metadata()
