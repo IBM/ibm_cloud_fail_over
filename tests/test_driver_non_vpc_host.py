@@ -312,8 +312,8 @@ class TestFailOverCrVip(Base):
         created = []
         original = lib.HAFailOver
 
-        def spy():
-            instance = original()
+        def spy(*args, **kwargs):
+            instance = original(*args, **kwargs)
             created.append(instance)
             return instance
 
