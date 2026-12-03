@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ibm_cloud_fail_over"
-version = "1.0.25"
+version = "2.0.0"
 authors = [
   { name="Eran Gampel", email="dev@gampel.net" },
 ]
