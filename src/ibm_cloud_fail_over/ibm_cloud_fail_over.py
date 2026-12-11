@@ -224,6 +224,32 @@ class HAFailOver():
                 self.logger(f"Error updating OS routes: ip addr {op} {prefix} dev {self.interface_name} returned {result.returncode}")
                 raise CalledProcessError(result.returncode, result.args)
 
+    def _route_belongs_to_vips(self, route: dict) -> bool:
+        """Check whether a route's destination is one of this resource's VIPs.
+
+        When no vip_addresses are configured (legacy single-VIP usage) every
+        route is considered a match, so existing behaviour is unchanged.
+        When vip_addresses are set, only routes whose destination equals a VIP
+        (a bare address is treated as /32) belong to this resource. This keeps
+        two resources that share ext_ip_1/ext_ip_2 from touching each other's routes.
+
+        Args:
+            route (dict): Route object from the VPC API
+
+        Returns:
+            bool: True if this resource should read/update the route
+        """
+        vips = [vip for vip in self.vip_addresses if vip]
+        if not vips:
+            return True
+        try:
+            destination = ip_network(route["destination"], strict=False)
+            return any(
+                destination == ip_network(vip if '/' in vip else f'{vip}/32', strict=False)
+                for vip in vips)
+        except ValueError:
+            return False
+
     def update_vpc_routing_table_route(self, cmd: str, ingress_types: Optional[list] = None) -> str:
         """Update VPC routing table route and optionally manage local OS routes.
 
@@ -300,6 +326,11 @@ class HAFailOver():
                     self.logger(f"Checking route: {route['name']} (ID: {route['id']})")
                     self.logger(f"Route details - destination: {route['destination']}, zone: {route['zone']['name']}, next_hop: {route['next_hop']['address']}")
 
+                    # Only handle routes for this resource's own VIP(s).
+                    if not self._route_belongs_to_vips(route):
+                        self.logger(f"Skipping route {route['name']}: destination {route['destination']} is not one of {self.vip_addresses}")
+                        continue
+
                     if route["next_hop"]["address"] in [self.ext_ip_1, self.ext_ip_2]:
                         if cmd == "GET":
                             self.logger(f"GET command - returning current next hop: {route['next_hop']['address']}")
@@ -308,9 +339,9 @@ class HAFailOver():
                         self.find_the_current_and_next_hop_ip(route["next_hop"]["address"])
 
                         if self.update_next_hop_vsi == route["next_hop"]["address"]:
+                            # Keep going: the same VIP may have another route (e.g. other zone) that still needs updating.
                             self.logger(f"Route update unnecessary - current hop: {self.next_hop_vsi}, new hop: {self.update_next_hop_vsi}")
-                            self._update_os_iface_vip_addresses(cmd)
-                            return route["next_hop"]["address"]
+                            continue
 
                         self.logger(f"Route update necessary - current hop: {self.next_hop_vsi}, new hop: {self.update_next_hop_vsi}")
 
