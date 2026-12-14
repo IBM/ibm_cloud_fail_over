@@ -66,6 +66,22 @@ def prefix(vip):
     return vip if "/" in vip else vip + "/32"
 
 
+def vpc_route(route_id, vip, next_hop, zone="us-south-1"):
+    """Build a route shaped like the VPC API returns it.
+
+    The destination is the VIP (as /32 unless it carries its own prefix),
+    which is how a real cr-vip route looks and what the route-ownership
+    filter compares against vip_addresses.
+    """
+    return {
+        "id": route_id, "name": "route-" + route_id,
+        "destination": prefix(vip),
+        "zone": {"name": zone},
+        "advertise": True, "priority": 2,
+        "next_hop": {"address": next_hop},
+    }
+
+
 # ---------------------------------------------------------------------------
 # FakeCloud – stand-in for the IBM Cloud VPC API
 #
@@ -73,8 +89,10 @@ def prefix(vip):
 # needs to talk to IBM Cloud.  FakeCloud.request() has the same signature and
 # returns just enough data to let the library code proceed:
 #
-#   GET /routing_tables  → one table called "tbl"
-#   GET /routes          → one route with next_hop == EXT_IP_1 in zone us-south-1
+#   GET /routing_tables  → one table called "tbl" (an ingress table when
+#                          self.ingress_table is True)
+#   GET /routes          → self.routes if a test set it; otherwise one route
+#                          for VIPS[0] with next_hop == EXT_IP_1 in us-south-1
 #   PATCH / POST / DELETE → empty dict (success, nothing to parse)
 #
 # self.calls records every (method, path) so tests can verify that a PATCH
@@ -94,6 +112,13 @@ class FakeCloud:
         # Where the route points right now.  Tests set this to EXT_IP_2 to
         # model "the peer is currently active".
         self.route_next_hop = EXT_IP_1
+        # Full route list for tests that need several routes (for example two
+        # resources sharing ext_ip_1/ext_ip_2).  None means the single default
+        # route above.  Build entries with vpc_route().
+        self.routes = None
+        # True makes the table an internet-ingress table, which is the case
+        # where a route in another zone is deleted and re-created.
+        self.ingress_table = False
 
     def request(self, method, path, headers=None, body=None):
         self.calls.append((method, path))
@@ -104,20 +129,30 @@ class FakeCloud:
             # are exercised exactly as in production.
             raise lib.ApiException("simulated {} failure".format(method))
         if method == "GET" and "/routes?" in path:
-            return {"routes": [{
-                "id": "r1", "name": "vip-route",
-                "destination": "192.168.100.0/24",
-                "zone": {"name": "us-south-1"},
-                "advertise": True, "priority": 2,
-                "next_hop": {"address": self.route_next_hop},
-            }]}
+            if self.routes is not None:
+                return {"routes": list(self.routes)}
+            route = vpc_route("r1", VIPS[0], self.route_next_hop)
+            route["name"] = "vip-route"
+            return {"routes": [route]}
         if method == "GET" and "/routing_tables?" in path:
-            return {"routing_tables": [{"id": "rt1", "name": "tbl"}]}
+            table = {"id": "rt1", "name": "tbl"}
+            if self.ingress_table:
+                table["route_internet_ingress"] = True
+            return {"routing_tables": [table]}
         return {}   # PATCH, POST, DELETE – success with no body
 
     def patches(self):
         """Return only the PATCH calls recorded so far."""
         return [c for c in self.calls if c[0] == "PATCH"]
+
+    def route_ids_for(self, method):
+        """Return the route id in the path of each `method` call on a route."""
+        return [p.split("/routes/")[1].split("?")[0]
+                for m, p in self.calls if m == method and "/routes/" in p]
+
+    def patched_route_ids(self):
+        """Return the id of each route that was PATCHed, in call order."""
+        return self.route_ids_for("PATCH")
 
     def patched_next_hops(self):
         """Return the next_hop address sent in each PATCH body."""
@@ -657,6 +692,284 @@ class TestFailOverCrVip(Base):
         self.vip_op("SET", vips=" , ")
         self.assertEqual(len(self.cloud.patches()), 1)
         self.assertEqual(self.ip_cmds, [])
+
+# ---------------------------------------------------------------------------
+# TestRouteBelongsToVips – tests _route_belongs_to_vips in isolation
+#
+# This is the route-ownership filter: a route belongs to a resource only when
+# its destination is one of that resource's vip_addresses.  No cloud and no
+# 'ip' command is involved, so these are pure input -> bool checks.
+# ---------------------------------------------------------------------------
+class TestRouteBelongsToVips(Base):
+    """Direct calls to HAFailOver._route_belongs_to_vips."""
+
+    def make(self, vips):
+        h = lib.HAFailOver()
+        h.vip_addresses = vips
+        return h
+
+    def owns(self, vips, destination):
+        return self.make(vips)._route_belongs_to_vips({"destination": destination})
+
+    def test_bare_vip_matches_its_32_route(self):
+        self.assertTrue(self.owns([VIPS[0]], VIPS[0] + "/32"))
+
+    def test_other_resources_vip_does_not_match(self):
+        # The reported bug: ASCS and ERS share ext_ip_1/ext_ip_2, so only the
+        # destination tells their routes apart.
+        self.assertFalse(self.owns([VIPS[0]], VIPS[1] + "/32"))
+        self.assertFalse(self.owns([VIPS[1]], VIPS[0] + "/32"))
+
+    def test_any_of_several_vips_matches(self):
+        self.assertTrue(self.owns(VIPS, VIPS[0] + "/32"))
+        self.assertTrue(self.owns(VIPS, VIPS[1] + "/32"))
+        self.assertFalse(self.owns(VIPS, "192.168.100.3/32"))
+
+    def test_vip_with_prefix_matches_the_same_network(self):
+        self.assertTrue(self.owns(["192.168.100.0/24"], "192.168.100.0/24"))
+
+    def test_vip_with_prefix_does_not_match_a_32_of_the_same_address(self):
+        # Matching is exact on the network, not 'contains'.
+        self.assertFalse(self.owns(["192.168.100.0/24"], "192.168.100.0/32"))
+
+    def test_bare_vip_does_not_match_a_wider_route_that_contains_it(self):
+        # The old fixture used 192.168.100.0/24 as the destination.  A /24
+        # that merely contains the VIP is not this resource's route.
+        self.assertFalse(self.owns([VIPS[0]], "192.168.100.0/24"))
+
+    def test_no_vips_means_every_route_matches(self):
+        # Legacy configuration without vip_addresses: match by next hop only.
+        self.assertTrue(self.owns([], VIPS[0] + "/32"))
+        self.assertTrue(self.owns([], "10.0.0.0/8"))
+
+    def test_only_empty_entries_count_as_no_vips(self):
+        self.assertTrue(self.owns(["", ""], VIPS[0] + "/32"))
+
+    def test_malformed_destination_does_not_match(self):
+        # Must not raise: one odd route must not break the whole loop.
+        self.assertFalse(self.owns([VIPS[0]], "not-an-ip"))
+
+    def test_ipv6_destination_does_not_match_an_ipv4_vip(self):
+        self.assertFalse(self.owns([VIPS[0]], "2001:db8::1/128"))
+
+
+# ---------------------------------------------------------------------------
+# TestRouteOwnership – end to end through fail_over_cr_vip with several routes
+#
+# Two resources, ASCS (VIPS[0]) and ERS (VIPS[1]), share the same node pair
+# EXT_IP_1/EXT_IP_2.  The routing table holds one /32 route per VIP.  Each
+# test runs ONE resource (the `vips` argument of vip_op) and checks which
+# routes it read, patched or recreated.
+# ---------------------------------------------------------------------------
+class TestRouteOwnership(Base):
+
+    ASCS, ERS = VIPS[0], VIPS[1]
+    OTHER_ZONE = "us-south-2"          # the metadata fake puts this node in us-south-1
+
+    def two_routes(self, ascs_hop, ers_hop):
+        self.cloud.routes = [vpc_route("ascs", self.ASCS, ascs_hop),
+                             vpc_route("ers", self.ERS, ers_hop)]
+
+    # --- the reported bug: two resources, same ext_ip_1/ext_ip_2 ---------
+
+    def test_ers_set_patches_only_the_ers_route(self):
+        # ERS starts on node 1.  Both routes point at a node in the pair, so
+        # the old code, which matched on next hop only, picked whichever route
+        # came first (the ASCS one).
+        self.as_node(EXT_IP_1)
+        self.two_routes(ascs_hop=EXT_IP_2, ers_hop=EXT_IP_2)
+        result = self.vip_op("SET", vips=self.ERS)
+        self.assertEqual(result, EXT_IP_1)
+        self.assertEqual(self.cloud.patched_route_ids(), ["ers"])
+        self.assertEqual(self.cloud.patched_next_hops(), [EXT_IP_1])
+
+    def test_ascs_set_patches_only_the_ascs_route(self):
+        self.as_node(EXT_IP_2)
+        self.two_routes(ascs_hop=EXT_IP_1, ers_hop=EXT_IP_1)
+        result = self.vip_op("SET", vips=self.ASCS)
+        self.assertEqual(result, EXT_IP_2)
+        self.assertEqual(self.cloud.patched_route_ids(), ["ascs"])
+
+    def test_set_assigns_only_its_own_vip_locally(self):
+        self.as_node(EXT_IP_1)
+        self.two_routes(ascs_hop=EXT_IP_2, ers_hop=EXT_IP_2)
+        self.vip_op("SET", vips=self.ERS)
+        self.assertEqual(self.ip_cmds, self.expected("add", [self.ERS]))
+
+    def test_set_leaves_the_other_resources_route_alone_when_it_is_correct(self):
+        # ASCS is healthy on node 1, ERS is being started on node 2.  The
+        # ASCS route points at the peer of this node, so a next-hop-only
+        # filter would 'correct' it and break ASCS.
+        self.as_node(EXT_IP_2)
+        self.two_routes(ascs_hop=EXT_IP_1, ers_hop=EXT_IP_1)
+        self.vip_op("SET", vips=self.ERS)
+        self.assertNotIn("ascs", self.cloud.patched_route_ids())
+        self.assertEqual(self.cloud.patched_route_ids(), ["ers"])
+
+    def test_get_returns_the_next_hop_of_its_own_route(self):
+        # ASCS on node 1, ERS on node 2.  The old code returned the first
+        # route that matched on next hop, so ERS reported node 1 and its
+        # monitor decided it was running where it was not.
+        self.two_routes(ascs_hop=EXT_IP_1, ers_hop=EXT_IP_2)
+        self.assertEqual(self.vip_op("GET", vips=self.ASCS), EXT_IP_1)
+        self.assertEqual(self.vip_op("GET", vips=self.ERS), EXT_IP_2)
+        self.assertEqual(self.cloud.patches(), [])
+
+    def test_get_is_independent_of_route_order(self):
+        self.cloud.routes = [vpc_route("ers", self.ERS, EXT_IP_2),
+                             vpc_route("ascs", self.ASCS, EXT_IP_1)]
+        self.assertEqual(self.vip_op("GET", vips=self.ASCS), EXT_IP_1)
+        self.assertEqual(self.vip_op("GET", vips=self.ERS), EXT_IP_2)
+
+    def test_resources_do_not_flip_each_others_routes_in_turn(self):
+        # The symptom reported: starting one resource moved the other's route,
+        # so both ended up on the same next hop.  Start ERS on node 1,
+        # then ASCS on node 2, and check that each run only
+        # ever touched its own route.
+        self.two_routes(ascs_hop=EXT_IP_2, ers_hop=EXT_IP_2)
+        self.as_node(EXT_IP_1)
+        self.vip_op("SET", vips=self.ERS)
+        first = self.cloud.patched_route_ids()
+        self.cloud.calls[:] = []
+        self.cloud.bodies[:] = []
+        self.as_node(EXT_IP_2)
+        self.two_routes(ascs_hop=EXT_IP_1, ers_hop=EXT_IP_1)
+        self.vip_op("SET", vips=self.ASCS)
+        second = self.cloud.patched_route_ids()
+        self.assertEqual((first, second), (["ers"], ["ascs"]))
+
+    # --- a route for some other VIP is never touched ----------------------
+
+    def test_route_for_unrelated_destination_is_never_patched(self):
+        # A route to the VIP of some other service whose next hop happens to
+        # be one of our nodes is not ours.
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("foreign", "192.168.100.77", EXT_IP_2)]
+        self.vip_op("SET", vips=self.ERS)
+        self.assertEqual(self.cloud.patched_route_ids(), [])
+        self.assertEqual(self.cloud.route_ids_for("DELETE"), [])
+
+    def test_foreign_route_in_another_zone_is_not_deleted_and_recreated(self):
+        # On an ingress table a route in another zone is deleted and re-created
+        # in the local zone.  That must not happen to someone else's route.
+        self.as_node(EXT_IP_1)
+        self.cloud.ingress_table = True
+        self.cloud.routes = [vpc_route("ascs", self.ASCS, EXT_IP_2, self.OTHER_ZONE)]
+        self.vip_op("SET", vips=self.ERS)
+        self.assertEqual(self.cloud.route_ids_for("DELETE"), [])
+        self.assertEqual([m for m, _ in self.cloud.calls if m == "POST"], [])
+
+    def test_no_route_for_the_vip_changes_nothing_in_the_cloud(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("ascs", self.ASCS, EXT_IP_2)]
+        self.vip_op("SET", vips=self.ERS)
+        changes = [m for m, _ in self.cloud.calls if m != "GET"]
+        self.assertEqual(changes, [])
+
+    def test_get_with_no_route_for_the_vip_reports_nothing(self):
+        # Empty result makes monitor report 'not running' (an empty string
+        # fails ip_address_validator) rather than someone else's next hop.
+        self.cloud.routes = [vpc_route("ascs", self.ASCS, EXT_IP_1)]
+        self.assertEqual(self.vip_op("GET", vips=self.ERS), "")
+
+    # --- every route of the VIP is examined, not just the first ----------
+
+    def test_continues_past_a_route_that_is_already_correct(self):
+        # Same VIP, two routes (one per zone).  The first already points at
+        # this node; the old code returned there and never fixed the second.
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("z1", self.ASCS, EXT_IP_1, "us-south-1"),
+                             vpc_route("z2", self.ASCS, EXT_IP_2, self.OTHER_ZONE)]
+        result = self.vip_op("SET", vips=self.ASCS)
+        self.assertEqual(result, EXT_IP_1)
+        self.assertEqual(self.cloud.patched_route_ids(), ["z2"])
+        self.assertEqual(self.cloud.patched_next_hops(), [EXT_IP_1])
+
+    def test_stale_route_first_then_correct_route(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("z2", self.ASCS, EXT_IP_2, self.OTHER_ZONE),
+                             vpc_route("z1", self.ASCS, EXT_IP_1, "us-south-1")]
+        self.vip_op("SET", vips=self.ASCS)
+        self.assertEqual(self.cloud.patched_route_ids(), ["z2"])
+
+    def test_all_routes_already_correct_patches_nothing_but_still_assigns_vip(self):
+        # Falling out of the loop (instead of the old early return) must still
+        # reach the local VIP assignment on SET.
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("z1", self.ASCS, EXT_IP_1, "us-south-1"),
+                             vpc_route("z2", self.ASCS, EXT_IP_1, self.OTHER_ZONE)]
+        result = self.vip_op("SET", vips=self.ASCS)
+        self.assertEqual(result, EXT_IP_1)
+        self.assertEqual(self.cloud.patches(), [])
+        self.assertEqual(self.ip_cmds, self.expected("add", [self.ASCS]))
+
+    def test_ingress_route_in_other_zone_is_deleted_and_recreated_for_own_vip(self):
+        # The delete/create path still works for the resource's own route and
+        # keeps the destination of THAT route.
+        self.as_node(EXT_IP_1)
+        self.cloud.ingress_table = True
+        self.cloud.routes = [vpc_route("ers", self.ERS, EXT_IP_2, self.OTHER_ZONE),
+                             vpc_route("ascs", self.ASCS, EXT_IP_2, self.OTHER_ZONE)]
+        self.vip_op("SET", vips=self.ERS)
+        self.assertEqual(self.cloud.route_ids_for("DELETE"), ["ers"])
+        posts = [json.loads(b) for m, b in self.cloud.bodies if m == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["destination"], prefix(self.ERS))
+        self.assertEqual(posts[0]["zone"], {"name": "us-south-1"})
+        self.assertEqual(posts[0]["next_hop"], {"address": EXT_IP_1})
+
+    # --- resources with more than one VIP, or a VIP with a prefix ---------
+
+    def test_resource_with_two_vips_handles_both_routes(self):
+        self.as_node(EXT_IP_1)
+        self.two_routes(ascs_hop=EXT_IP_2, ers_hop=EXT_IP_2)
+        self.vip_op("SET", vips=",".join(VIPS))
+        self.assertEqual(self.cloud.patched_route_ids(), ["ascs", "ers"])
+        self.assertEqual(self.ip_cmds, self.expected("add"))
+
+    def test_vip_with_prefix_selects_the_route_with_that_prefix(self):
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("net", "192.168.100.0/24", EXT_IP_2),
+                             vpc_route("host", self.ASCS, EXT_IP_2)]
+        self.vip_op("SET", vips="192.168.100.0/24")
+        self.assertEqual(self.cloud.patched_route_ids(), ["net"])
+
+    def test_padded_vip_string_still_selects_the_route(self):
+        # fail_over_cr_vip strips the entries; the stripped value is what is
+        # compared with the route destination.
+        self.as_node(EXT_IP_1)
+        self.two_routes(ascs_hop=EXT_IP_2, ers_hop=EXT_IP_2)
+        self.vip_op("SET", vips="  " + self.ERS + " ,")
+        self.assertEqual(self.cloud.patched_route_ids(), ["ers"])
+
+    # --- legacy: no vip_addresses -----------------------------------------
+
+    def test_without_vip_addresses_routes_are_matched_by_next_hop_only(self):
+        # Characterization of the backward-compatible mode: with no VIPs the
+        # destination is ignored, so a route whose next hop is in the pair is
+        # handled whatever its destination, and one outside the pair is not.
+        # This is also the mode in which two resources would still collide,
+        # which is why multi-resource setups must set vip_addresses.
+        self.as_node(EXT_IP_1)
+        self.cloud.routes = [vpc_route("outside", self.ERS, "10.240.0.99"),
+                             vpc_route("inside", self.ASCS, EXT_IP_2)]
+        self.vip_op("SET", vips="")
+        self.assertEqual(self.cloud.patched_route_ids(), ["inside"])
+
+    def test_without_vip_addresses_get_returns_first_next_hop_in_the_pair(self):
+        self.cloud.routes = [vpc_route("outside", self.ERS, "10.240.0.99"),
+                             vpc_route("inside", self.ASCS, EXT_IP_2)]
+        self.assertEqual(self.vip_op("GET", vips=""), EXT_IP_2)
+
+    # --- UNSET never reads routes -----------------------------------------
+
+    def test_unset_does_not_look_at_routes_for_any_vip(self):
+        self.two_routes(ascs_hop=EXT_IP_1, ers_hop=EXT_IP_2)
+        self.vip_op("UNSET", vips=self.ERS)
+        self.assertEqual(self.cloud.calls, [])
+        self.assertEqual(self.ip_cmds, self.expected("del", [self.ERS]))
+
+
 
 # ---------------------------------------------------------------------------
 # live() – optional mode that really runs ip a add/del on a Linux host.
