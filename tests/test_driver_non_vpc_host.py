@@ -28,6 +28,7 @@ ZONE_1 = "us-south-1"
 ZONE_2 = "us-south-2"
 ZONE_MAP = "{}:{};{}:{}".format(EXT_IP_1, ZONE_1, EXT_IP_2, ZONE_2)
 VPC_URL = "https://us-south.iaas.cloud.ibm.com"
+VIP = "192.168.100.1"
 METADATA = {"vpc": {"id": "vpc-meta"}, "zone": {"name": "zone-meta"}}
 
 
@@ -54,7 +55,7 @@ class FakeCloud:
         if method == "GET" and "/routes?" in path:
             return {"routes": [{
                 "id": "r1", "name": "vip-route",
-                "destination": "192.168.100.0/24",
+                "destination": VIP + "/32",
                 "zone": {"name": self.route_zone},
                 "advertise": True, "priority": 2,
                 "next_hop": {"address": self.route_next_hop},
@@ -329,7 +330,7 @@ class TestBackwardCompatibility(Base):
     """
 
     OLD_ARGS = ("https://us-south.iaas.cloud.ibm.com", EXT_IP_1, EXT_IP_2,
-                "key", "eth0", "192.168.100.1")
+                "key", "eth0", VIP)
 
     def old_call(self, cmd, *args):
         """Call the way the agent does: positional only, no new parameters."""
