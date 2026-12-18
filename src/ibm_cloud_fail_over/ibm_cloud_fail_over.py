@@ -16,7 +16,11 @@
 
 """IBM Cloud Fail Over module.
 
-This module provides functions for handling failover operations in IBM Cloud VPC.
+This module provides functions for handling failover operations in IBM Cloud VPC, including:
+    - Custom route failover with VIP address management
+    - Floating IP (FIP) failover between virtual network interfaces
+    - Public Address Range (PAR) failover and zone management
+    - VPC routing table management across multiple availability zones
 """
 from http.client import HTTPConnection, HTTPSConnection
 from importlib.metadata import version as v
@@ -64,7 +68,24 @@ class ApiException(Exception):
 class HAFailOver():
     """IBM Cloud Fail Over handler class.
 
-    This class provides methods for handling failover operations in IBM Cloud VPC.
+    This class provides methods for handling failover operations in IBM Cloud VPC, including:
+        - VPC routing table management and custom route updates
+        - Floating IP (FIP) attachment and detachment
+        - Public Address Range (PAR) zone management
+        - VIP address assignment to local network interfaces
+        - Multi-zone failover with automatic route recreation
+
+    Authentication is supported via:
+        - IBM Cloud API key
+        - IAM token (direct or from file)
+        - Trusted profile (via instance metadata service)
+
+    Typical usage:
+        # Initialize with API key
+        ha = HAFailOver(api_key="your-api-key", vpc_url="https://us-south.iaas.cloud.ibm.com")
+
+        # Update routes to point to this node
+        next_hop = ha.update_vpc_routing_table_route("SET")
     """
     API_KEY = "API_KEY"
     DEBUG = "DEBUG"
@@ -118,22 +139,23 @@ class HAFailOver():
         Constructor parameters take precedence over environment variables.
 
         Args:
-            api_key: IBM Cloud API key (env: API_KEY)
-            debug: Enable debug logging (env: DEBUG, default: False)
-            ext_ip_1: IP address of first VSI (env: EXT_IP_1)
-            ext_ip_2: IP address of second VSI (env: EXT_IP_2)
-            iam_token: IAM access token or '@/path/to/file' holding one. A file is re-read
-                on every request. Takes precedence over api_key.
-            interface_name: Network interface name for VIP addresses
-            vip_addresses: List of VIP addresses to assign locally
-            vpc_id: VPC ID (env: VPC_ID). Read from instance metadata when empty.
-            vpc_url: IBM Cloud VPC regional URL (env: VPC_URL)
-            vsi_local_az: Local availability zone (env: VSI_LOCAL_AZ). Read from instance
-                metadata when empty.
+            api_key (str, optional): IBM Cloud API key (env: API_KEY). Required if iam_token is not provided
+                and trusted profile is not available.
+            debug (bool, optional): Enable debug logging (env: DEBUG, default: False)
+            ext_ip_1 (str, optional): IP address of first VSI (env: EXT_IP_1). Required for route failover operations.
+            ext_ip_2 (str, optional): IP address of second VSI (env: EXT_IP_2). Required for route failover operations.
+            iam_token (str, optional): IAM access token or '@/path/to/file' holding one. A file is re-read
+                on every request. Takes precedence over api_key and trusted profile.
+            interface_name (str, optional): Network interface name for VIP addresses. Required when using vip_addresses.
+            vip_addresses (list[str], optional): List of VIP addresses to assign locally. Optional; when empty, all routes
+                matching ext_ip_1/ext_ip_2 are managed (legacy behavior).
+            vpc_id (str, optional): VPC ID (env: VPC_ID). Read from instance metadata when empty.
+            vpc_url (str, optional): IBM Cloud VPC regional URL (env: VPC_URL). Required for VPC API operations.
+            vsi_local_az (str, optional): Local availability zone (env: VSI_LOCAL_AZ). Read from instance
+                metadata when empty. Required for route creation in specific zones.
 
-        Note:
-            vpc_url is optional but required for most operations. If not provided via parameter
-            or environment variable, operations that require VPC API access will fail.
+        Raises:
+            ApiException: If metadata service is unavailable when trying to read vpc_id or vsi_local_az
         """
         self.debug = debug if debug is not None else env.get(self.DEBUG, 'false').lower() in ('true', '1', 'yes', 'on')
 
@@ -235,18 +257,20 @@ class HAFailOver():
                 conn.close()
 
     def update_vpc_fip(self, cmd: str, vni_id: str, fip_id: str) -> bool:
-        """Update floating IP attachment.
+        """Update floating IP attachment to a virtual network interface.
+
+        Attaches or detaches a floating IP from a VNI. This operation is idempotent.
 
         Args:
-            cmd (str): 'add' or 'remove'
-            vni_id (str): VNI ID
-            fip_id (str): Floating IP ID
+            cmd (str): Operation to perform - 'add' to attach FIP to VNI, 'remove' to detach FIP from VNI
+            vni_id (str): Virtual Network Interface ID (UUID format)
+            fip_id (str): Floating IP ID (UUID format)
 
         Returns:
             bool: True if the operation was successful
 
         Raises:
-            ApiException: If there is an error updating the floating IP
+            ApiException: If the API request fails or authentication fails
         """
         self.logger("Calling update vpc routing table route method VIP.")
         self.logger(f"VPC ID: {self.vpc_id}")
@@ -272,11 +296,16 @@ class HAFailOver():
     def _update_os_iface_vip_addresses(self, cmd: str) -> None:
         """Update local OS network interface VIP addresses.
 
+        Adds or removes VIP addresses from the local network interface using the 'ip addr' command.
+        If vip_addresses is empty, no operation is performed. Addresses without a prefix are
+        treated as /32 (single host).
+
         Args:
-            cmd (str): 'SET' or 'UNSET'
+            cmd (str): 'SET' to add VIP addresses to interface, 'UNSET' to remove VIP addresses
 
         Raises:
-            CalledProcessError: If the ip command fails with a non-recoverable error
+            CalledProcessError: If the ip command fails with a non-recoverable error (exit code != 2).
+                Exit code 2 indicates the address was already added/removed and is treated as success.
         """
         self.logger("Calling update OS routes.")
         self.logger(f"Command: {cmd}")
@@ -299,11 +328,10 @@ class HAFailOver():
     def _route_belongs_to_vips(self, route: dict) -> bool:
         """Check whether a route's destination is one of this resource's VIPs.
 
-        When no vip_addresses are configured (legacy single-VIP usage) every
-        route is considered a match, so existing behaviour is unchanged.
-        When vip_addresses are set, only routes whose destination equals a VIP
-        (a bare address is treated as /32) belong to this resource. This keeps
-        two resources that share ext_ip_1/ext_ip_2 from touching each other's routes.
+        When no vip_addresses are configured (legacy single-VIP usage) every route is considered a match,
+        so existing behaviour is unchanged. When vip_addresses are set,
+        only routes whose destination equals a VIP (a bare address is treated as /32) belong to this resource.
+        This keeps two resources that share ext_ip_1/ext_ip_2 from touching each other's routes.
 
         Args:
             route (dict): Route object from the VPC API
@@ -322,25 +350,39 @@ class HAFailOver():
         except ValueError:
             return False
 
-    def update_vpc_routing_table_route(self, cmd: str, ingress_types: Optional[list] = None) -> str:
-        """Update VPC routing table route and optionally manage local OS routes.
+    def update_vpc_routing_table_route(self, cmd: str, ingress_types: Optional[list[str]] = None) -> str:
+        """Update VPC routing table routes and optionally manage local OS routes.
+
+        This method processes ALL routing tables in the VPC, but only updates routes that:
+            1. Have a next hop matching ext_ip_1 or ext_ip_2
+            2. Have a destination matching one of the configured vip_addresses
+                (or all routes if vip_addresses is empty)
+
+        For ingress routing tables (identified by ingress_types parameter):
+            - Routes in the wrong zone are deleted and recreated in the correct zone
+            - Routes in the correct zone are updated in place
+
+        For non-ingress routing tables:
+            - Routes are always updated in place regardless of zone
 
         Args:
-            cmd (str): 'SET', 'GET', or 'UNSET'
-                - 'SET': Update VPC routes and add VIP addresses to local interface
+            cmd (str): Operation to perform:
+                - 'SET': Update VPC routes to point to this node and add VIP addresses to local interface
                 - 'GET': Return current next hop without making changes
                 - 'UNSET': Remove VIP addresses from local interface (no VPC update)
-            ingress_types (list, optional): List of ingress types to update. Can include:
-                - 'route_internet_ingress'
-                - 'route_direct_link_ingress'
-                - 'route_transit_gateway_ingress'
-                Defaults to ['route_direct_link_ingress', 'route_transit_gateway_ingress', 'route_internet_ingress']
+            ingress_types (list[str], optional): List of ingress routing table types to identify for zone-aware updates.
+                Can include:
+                - 'route_internet_ingress': Internet ingress routing tables
+                - 'route_direct_link_ingress': Direct Link ingress routing tables
+                - 'route_transit_gateway_ingress': Transit Gateway ingress routing tables
+                Defaults to all three types if not specified.
 
         Returns:
-            str: Updated next hop IP address, or empty string for UNSET command
+            str: Updated next hop IP address for SET/GET commands, or empty string for UNSET command
 
         Raises:
-            ApiException: If there is an error updating the routing table route
+            ApiException: If VPC API requests fail, authentication fails, or no routing tables are found
+            CalledProcessError: If local interface VIP updates fail (SET/UNSET commands only)
         """
         self.logger("Calling update vpc routing table route method VIP.")
         self.logger(f"VPC ID: {self.vpc_id}")
@@ -493,9 +535,8 @@ class HAFailOver():
     def _get_token_from_iam_token(self) -> str:
         """Get the bearer token from the iam_token parameter.
 
-        The parameter is either the token itself or '@/path/to/file'. A file is
-        read on every call, so a caller can refresh it while this process runs.
-        The token is never logged.
+        The parameter is either the token itself or '@/path/to/file'. A file is read on every call,
+        so a caller can refresh it while this process runs. The token is never logged.
 
         Returns:
             str: Bearer token
@@ -535,14 +576,20 @@ class HAFailOver():
     def _get_iam_token_from_tp(self, connection: Union[HTTPConnection, HTTPSConnection]) -> str:
         """Get IAM token from trusted profile.
 
+        Retrieves an IAM access token using the instance's trusted profile binding.
+        This requires that a trusted profile is bound to the VSI instance.
+
         Args:
             connection (Union[HTTPConnection, HTTPSConnection]): HTTP or HTTPS connection to metadata service
 
-        Raises:
-            ApiException: If access token cannot be retrieved
-
         Returns:
-            str: Bearer token
+            str: Bearer token for API authentication
+
+        Raises:
+            ApiException: If access token cannot be retrieved, typically because:
+                - No trusted profile is bound to the instance
+                - Metadata service is not accessible
+                - Trusted profile lacks required permissions
         """
         metadata_token = self._get_metadata_token(connection)
         connection.request("POST",
@@ -650,11 +697,17 @@ class HAFailOver():
     def _get_metadata_connection(self) -> Union[HTTPConnection, HTTPSConnection]:
         """Get metadata service connection.
 
-        Raises:
-            ApiException: If metadata service is not accessible
+        Attempts to connect to the metadata service on port 80 (HTTP) first, then port 443 (HTTPS).
+        The metadata service must be enabled on the VSI instance.
 
         Returns:
-            HTTPConnection | HTTPSConnection: Connection to metadata service
+            Union[HTTPConnection, HTTPSConnection]: Connection to metadata service
+
+        Raises:
+            ApiException: If metadata service is not accessible on either port, typically because:
+                - Metadata service is not enabled on the instance
+                - Network connectivity issues
+                - No trusted profile is bound to the instance
         """
         connection = None
         if self._check_connectivity(self.METADATA_HOST, 80):
@@ -669,13 +722,18 @@ class HAFailOver():
         return connection
 
     def _get_token_from_apikey(self) -> str:
-        """Get token from API key.
+        """Get IAM token from API key.
+
+        Exchanges an IBM Cloud API key for an IAM access token using the private IAM endpoint.
 
         Returns:
-            str: Bearer token
+            str: Bearer token for API authentication (format: "Bearer <token>")
 
         Raises:
-            Exception: If there is an error retrieving the token
+            ApiException: If token retrieval fails due to:
+                - Invalid API key
+                - Network connectivity issues
+                - IAM service unavailability
         """
         # URL for token
         conn = HTTPSConnection("private.iam.cloud.ibm.com")
@@ -751,6 +809,7 @@ class HAFailOver():
 
         Returns:
             str: Canonical form of the IP address
+
         Raises:
             ApiException: If address is not a valid IP address
         """
@@ -809,11 +868,9 @@ class HAFailOver():
     def set_local_ip(self) -> None:
         """Set local_ip to whichever of ext_ip_1 / ext_ip_2 is assigned to this host.
 
-        Lets route updates point at this node explicitly instead of toggling the
-        route to "the other" address, which would move traffic away from this
-        node when it is already the active one. If neither address is found,
-        local_ip is left unchanged and find_the_current_and_next_hop_ip falls
-        back to the toggle behaviour.
+        Lets route updates point at this node explicitly instead of toggling the route to "the other" address,
+        which would move traffic away from this node when it is already the active one. If neither address is found,
+        local_ip is left unchanged and find_the_current_and_next_hop_ip falls back to the toggle behaviour.
 
         Raises:
             ApiException: If the host's addresses cannot be listed
@@ -830,13 +887,20 @@ class HAFailOver():
             self.local_ip = self.ext_ip_2
 
     def find_the_current_and_next_hop_ip(self, route_address: str) -> None:
-        """Find current and next hop IP addresses.
+        """Determine current and next hop IP addresses for route updates.
 
-        Sets the instance variables next_hop_vsi and update_next_hop_vsi based on
-        the current route address and configured external IPs.
+        Sets instance variables next_hop_vsi and update_next_hop_vsi based on:
+            1. If local_ip is set: update_next_hop_vsi = local_ip (point route to this node)
+            2. Otherwise: toggle between ext_ip_1 and ext_ip_2 based on current route_address
+
+        This allows explicit routing to the active node when local_ip is known, or failover toggling when it's not.
 
         Args:
-            route_address (str): Current route address
+            route_address (str): Current next hop IP address from the VPC route
+
+        Side Effects:
+            Sets self.next_hop_vsi to the current route address
+            Sets self.update_next_hop_vsi to the desired new next hop address
         """
         if self.local_ip:
             # Point VPC route to this node explicitly
@@ -914,19 +978,22 @@ class HAFailOver():
 
     def get_next_hop_for_cidr(self, cidr: str, api_version: str = "2026-06-01",
                              maturity: Optional[str] = None, generation: str = "2") -> Optional[str]:
-        """Get the next hop IP address for a given CIDR in the internet ingress routing table.
+        """Get the next hop IP address for a given CIDR in internet ingress routing tables.
+
+        Searches only internet ingress routing tables for a route matching the specified CIDR.
+        Returns the next hop IP address of the first matching route found.
 
         Args:
-            cidr (str): The CIDR to search for in routing tables
-            api_version (str, optional): API version to use. Defaults to "2026-06-01".
-            maturity (str, optional): API maturity level. Defaults to None (omitted for GA APIs).
-            generation (str, optional): API generation. Defaults to "2".
+            cidr (str): The CIDR block to search for (e.g., "10.0.0.0/24")
+            api_version (str, optional): VPC API version to use. Defaults to "2026-06-01".
+            maturity (str, optional): API maturity level (e.g., "beta", "development"). Defaults to None for GA APIs.
+            generation (str, optional): VPC API generation. Defaults to "2".
 
         Returns:
-            Optional[str]: The next hop IP address for the route matching the CIDR, or None if not found
+            Optional[str]: The next hop IP address for the matching route, or None if no route found
 
         Raises:
-            ApiException: If there is an error getting the next hop
+            ApiException: If VPC API requests fail, authentication fails, or no routing tables exist
         """
         self.logger(f"Getting next hop for CIDR: {cidr}")
         self.logger(f"VPC ID: {self.vpc_id}")
@@ -976,12 +1043,17 @@ class HAFailOver():
     def _find_next_hop_in_routes(self, routes: list, cidr: str) -> Optional[str]:
         """Find the next hop IP address in a list of routes for a given CIDR.
 
+        Uses a three-tier search strategy:
+            1. Exact CIDR match: Returns immediately if found
+            2. Smallest containing prefix: Finds the most specific route that contains the target CIDR
+            3. Default route: Falls back to 0.0.0.0/0 if no other match found
+
         Args:
-            routes (list): List of route objects
-            cidr (str): The CIDR to find a route for
+            routes (list): List of route objects from VPC API
+            cidr (str): The CIDR block to find a route for
 
         Returns:
-            Optional[str]: The next hop IP address, or None if not found
+            Optional[str]: The next hop IP address, or None if no matching route found
         """
         # First try exact CIDR match
         for route in routes:
@@ -1023,19 +1095,22 @@ class HAFailOver():
 
     def get_next_hop_for_par(self, range_id: str, api_version: str = "2026-06-01",
                             maturity: Optional[str] = None, generation: str = "2") -> Optional[str]:
-        """Get the next hop IP address for a public address range.
+        """Get the next hop IP address for a Public Address Range (PAR).
+
+        Retrieves the PAR's CIDR block and searches internet ingress routing tables
+        for a matching route. Uses the same search strategy as get_next_hop_for_cidr.
 
         Args:
-            range_id (str): The ID of the public address range
-            api_version (str, optional): API version to use. Defaults to "2026-06-01".
-            maturity (str, optional): API maturity level. Defaults to None (omitted for GA APIs).
-            generation (str, optional): API generation. Defaults to "2".
+            range_id (str): The ID (UUID) of the public address range
+            api_version (str, optional): VPC API version to use. Defaults to "2026-06-01".
+            maturity (str, optional): API maturity level. Defaults to None for GA APIs.
+            generation (str, optional): VPC API generation. Defaults to "2".
 
         Returns:
             Optional[str]: The next hop IP address for the route, or None if not found
 
         Raises:
-            ApiException: If there is an error getting the next hop
+            ApiException: If PAR retrieval fails, routing table access fails, or authentication fails
         """
         self.logger(f"Getting next hop for public address range: {range_id}")
 
@@ -1084,19 +1159,27 @@ class HAFailOver():
             raise ApiException(f"Error getting next hop for public address range: {e}") from e
 
     def get_public_address_range(self, range_id: str, api_version: str = "2026-06-01", maturity: Optional[str] = None, generation: str = "2") -> dict:
-        """Get information about a public address range.
+        """Get information about a Public Address Range (PAR).
+
+        Retrieves PAR details including CIDR block, target zone, and configuration.
+        Note: GA endpoints do not accept the maturity parameter; it is automatically omitted for maturity="ga".
 
         Args:
-            range_id (str): The ID of the public address range to get
-            api_version (str, optional): API version to use. Defaults to "2026-06-01".
-            maturity (str, optional): API maturity level. Defaults to None (omitted for GA APIs).
-            generation (str, optional): API generation. Defaults to "2".
+            range_id (str): The ID (UUID) of the public address range
+            api_version (str, optional): VPC API version to use. Defaults to "2026-06-01".
+            maturity (str, optional): API maturity level. Defaults to None for GA APIs.
+            generation (str, optional): VPC API generation. Defaults to "2".
 
         Returns:
-            dict: The public address range information
+            dict: Public address range information including:
+                - cidr: The CIDR block of the range
+                - target: Target configuration including zone
+                - id: Range ID
+                - name: Range name
+                - Other PAR properties
 
         Raises:
-            ApiException: If there is an error getting the range
+            ApiException: If PAR retrieval fails or authentication fails
         """
         self.logger("Getting public address range information")
         self.logger(f"Range ID: {range_id}")
@@ -1128,19 +1211,24 @@ class HAFailOver():
             raise ApiException(f"Unexpected error: {e}") from e
 
     def _update_range_zone(self, range_id: str, api_version: str, maturity: Optional[str], generation: str) -> dict:
-        """Update the zone of a public address range.
+        """Update the target zone of a Public Address Range (PAR).
+
+        Updates the PAR to target the zone specified in self.vsi_local_az.
+        This is typically called after checking zone compatibility to move a PAR to the active node's zone.
+
+        Note: GA endpoints do not accept the maturity parameter; it is automatically omitted for maturity="ga".
 
         Args:
-            range_id: The ID of the public address range to update
-            api_version: API version to use
-            maturity: API maturity level
-            generation: API generation
+            range_id (str): The ID (UUID) of the public address range to update
+            api_version (str): VPC API version to use
+            maturity (str, optional): API maturity level
+            generation (str): VPC API generation
 
         Returns:
-            dict: The updated public address range information
+            dict: Updated public address range information
 
         Raises:
-            ApiException: If there is an error updating the range
+            ApiException: If the update fails or authentication fails
         """
         self.logger("Updating public address range target zone")
         conn = HTTPSConnection(self.vpc_url.replace('https://', ''))
@@ -1191,10 +1279,10 @@ class HAFailOver():
         """Check if the public address range and VSI are in the same zone.
 
         Args:
-            range_id: The ID of the public address range to check
-            api_version: API version to use
-            maturity: API maturity level
-            generation: API generation
+            range_id (str): The ID of the public address range to check
+            api_version (str, optional): API version to use
+            maturity (str, optional): API maturity level
+            generation (str, optional): API generation
 
         Returns:
             A tuple containing:
@@ -1248,16 +1336,19 @@ class HAFailOver():
             raise ApiException(f"Unexpected error: {e}") from e
 
     def check_next_hop_in_internet_ingress(self, next_hop_ip: str) -> bool:
-        """Check if a specific next hop IP is used in the internet ingress routing table.
+        """Check if a specific next hop IP is used in any internet ingress routing table.
+
+        Searches all internet ingress routing tables to determine if any route currently uses the specified next hop IP.
+        Useful for verifying failover state or determining which node is currently active.
 
         Args:
-            next_hop_ip (str): The next hop IP address to check for
+            next_hop_ip (str): The next hop IP address to search for
 
         Returns:
-            bool: True if the next hop IP is found in the internet ingress routing table, False otherwise
+            bool: True if the next hop IP is found in any internet ingress routing table route, False otherwise
 
         Raises:
-            ApiException: If there is an error checking the routing tables
+            ApiException: If routing table access fails or authentication fails
         """
         self.logger("Checking next hop in internet ingress routing table")
         self.logger(f"Next hop IP to check: {next_hop_ip}")
@@ -1334,21 +1425,29 @@ class HAFailOver():
 def get_next_hop_for_par(range_id: str, vpc_url: str = "", api_key: str = "",
                         api_version: str = "2026-06-01", maturity: Optional[str] = None,
                         generation: str = "2") -> Optional[str]:
-    """Get the next hop IP address for a public address range.
+    """Get the next hop IP address for a Public Address Range (PAR).
+
+    Convenience function that creates an HAFailOver instance and retrieves the next hop for a PAR.
+    Requires VPC instance metadata service to be enabled to retrieve VPC ID.
+
+    The function automatically retrieves the public address range's CIDR and searches for it in the internet ingress routing table.
+    If no exact CIDR match is found, it uses prefix matching to find the most specific route.
+    If no matching route is found, it falls back to the default route (0.0.0.0/0).
 
     Args:
-        range_id (str): The ID of the public address range
-        vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to "".
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
-        api_version (str, optional): API version to use. Defaults to "2026-06-01".
-        maturity (str, optional): API maturity level. Defaults to None (omitted for GA APIs).
-        generation (str, optional): API generation. Defaults to "2".
+        range_id (str): The ID (UUID) of the public address range
+        vpc_url (str, optional): IBM Cloud VPC regional URL (e.g., "https://us-south.iaas.cloud.ibm.com").
+            Defaults to empty string (read from VPC_URL environment variable).
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from API_KEY environment variable).
+        api_version (str, optional): VPC API version to use. Defaults to "2026-06-01".
+        maturity (str, optional): API maturity level. Defaults to None for GA APIs.
+        generation (str, optional): VPC API generation. Defaults to "2".
 
     Returns:
         Optional[str]: The next hop IP address for the route, or None if not found
 
     Raises:
-        ApiException: If there is an error getting the next hop
+        ApiException: If PAR retrieval fails, metadata service is unavailable, or authentication fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
@@ -1364,23 +1463,31 @@ def get_next_hop_for_par(range_id: str, vpc_url: str = "", api_key: str = "",
 
 def fail_over_public_address_range(range_id: str, vpc_url: str = "", api_key: str = "", api_version: str = "2026-06-01",
                                  maturity: Optional[str] = None, generation: str = "2", nexthop_ip_1: str = "", nexthop_ip_2: str = "") -> Optional[dict]:
-    """Update the target zone of a public address range to match the VSI's local availability zone.
+    """Perform Public Address Range (PAR) failover to this node.
+
+    Executes a complete PAR failover operation:
+        1. Determines which node is local (nexthop_ip_1 or nexthop_ip_2)
+        2. Updates VPC routes to point to this node
+        3. Updates PAR target zone to match this node's zone (if needed)
+
+    Returns None if the PAR is already in the correct zone and no update was needed.
 
     Args:
-        range_id (str): The ID of the public address range to update
-        vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to "".
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
-        api_version (str, optional): API version to use. Defaults to "2026-06-01".
-        maturity (str, optional): API maturity level. Defaults to None (omitted for GA APIs).
-        generation (str, optional): API generation. Defaults to "2".
-        nexthop_ip_1 (str, optional): IP address of the first VSI. Defaults to "".
-        nexthop_ip_2 (str, optional): IP address of the second VSI. Defaults to "".
+        range_id (str): The ID (UUID) of the public address range to fail over
+        vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to empty string (read from environment).
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from environment).
+        api_version (str, optional): VPC API version to use. Defaults to "2026-06-01".
+        maturity (str, optional): API maturity level. Defaults to None for GA APIs.
+        generation (str, optional): VPC API generation. Defaults to "2".
+        nexthop_ip_1 (str, optional): IP address of the first VSI. Defaults to empty string (read from EXT_IP_1).
+        nexthop_ip_2 (str, optional): IP address of the second VSI. Defaults to empty string (read from EXT_IP_2).
 
     Returns:
-        Optional[dict]: The updated public address range information if updated, None if no update needed
+        Optional[dict]: Updated PAR information if zone was changed, None if no update needed
 
     Raises:
-        ApiException: If VPC ID cannot be retrieved, required parameters are missing, or there is an error updating the range
+        ApiException: If VPC ID cannot be retrieved, required parameters are missing,
+            route update fails, or PAR update fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
@@ -1420,6 +1527,10 @@ def fail_over_check_par_zone_compatibility(
 ) -> Tuple[bool, str]:
     """Check if the public address range and VSI are in the same zone.
 
+    Useful for checking zone compatibility before performing failover operations.
+    This allows verification that a PAR and VSI are properly aligned before
+    attempting to update routing or perform other failover actions.
+
     Args:
         range_id (str): The ID of the public address range to check
         vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to "".
@@ -1453,16 +1564,22 @@ def fail_over_check_par_zone_compatibility(
     )
 
 def fail_over(cmd: str) -> str:
-    """Execute failover operation.
+    """Execute custom route failover operation.
+
+    Performs VPC custom route failover using configuration from environment variables.
+    Requires API_KEY, VPC_URL, VPC_ID, EXT_IP_1, and EXT_IP_2 to be set.
 
     Args:
-        cmd (str): Command to execute - 'GET' to retrieve current next hop, 'SET' to update routing
+        cmd (str): Command to execute:
+            - 'GET': Retrieve current next hop without making changes
+            - 'SET': Update VPC routes to point to this node
 
     Returns:
-        str: Status message indicating the updated custom route
+        str: Status message in format "Updated Custom Route: <next_hop_ip>"
+            where <next_hop_ip> is the new next hop address (for SET) or current next hop address (for GET)
 
     Raises:
-        ApiException: If there is an error during the failover operation
+        ApiException: If environment variables are missing, VPC API requests fail, or authentication fails
     """
     ha_fail_over = HAFailOver()
     ha_fail_over.set_local_ip()
@@ -1470,34 +1587,47 @@ def fail_over(cmd: str) -> str:
     return "Updated Custom Route: " + str(made_update)
 
 def fail_over_fip(cmd: str, vni_id: str, fip_id: str) -> None:
-    """Execute floating IP failover.
+    """Execute Floating IP (FIP) failover operation.
+
+    Attaches or detaches a floating IP from a virtual network interface.
+    Requires API_KEY and VPC_URL environment variables to be set.
 
     Args:
-        cmd (str): Command to execute - 'add' to attach or 'remove' to detach floating IP
+        cmd (str): Command to execute:
+            - 'add': Attach floating IP to the specified VNI
+            - 'remove': Detach floating IP from the specified VNI
         vni_id (str): Virtual Network Interface UUID
         fip_id (str): Floating IP UUID
 
+    Returns:
+        None
+
     Raises:
-        ApiException: If there is an error updating the floating IP attachment
+        ApiException: If environment variables are missing, VPC API requests fail, or authentication fails
     """
     ha_fail_over = HAFailOver()
     ha_fail_over.update_vpc_fip(cmd, vni_id, fip_id)
 
 def fail_over_floating_ip_stop(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_id: str, api_key: str = "") -> Tuple[Optional[str], Optional[str]]:
-    """Stop floating IP failover by removing the floating IP from the local VNI.
+    """Stop floating IP failover by removing FIP from the local VNI.
+
+    Identifies which VNI (vni_id_1 or vni_id_2) is local to this instance
+    using VNI metadata, then removes the floating IP from that VNI.
 
     Args:
         vpc_url (str): IBM Cloud VPC regional URL
-        vni_id_1 (str): First Virtual Network Interface ID
-        vni_id_2 (str): Second Virtual Network Interface ID
-        fip_id (str): Floating IP ID to detach
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
+        vni_id_1 (str): First Virtual Network Interface ID (UUID)
+        vni_id_2 (str): Second Virtual Network Interface ID (UUID)
+        fip_id (str): Floating IP ID (UUID) to detach
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from environment).
 
     Returns:
-        Tuple[Optional[str], Optional[str]]: Tuple containing floating IP ID and IP address, or (None, None) if not found
+        Tuple[Optional[str], Optional[str]]: Tuple containing:
+            - Floating IP ID currently attached to this instance (or None)
+            - Floating IP address currently attached to this instance (or None)
 
     Raises:
-        ApiException: If there is an error removing the floating IP or accessing metadata
+        ApiException: If VNI metadata is unavailable, FIP removal fails, or authentication fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
@@ -1512,20 +1642,25 @@ def fail_over_floating_ip_stop(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_i
     return fail_over_get_attached_fip(api_key)
 
 def fail_over_floating_ip_start(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_id: str, api_key: str = "") -> Tuple[Optional[str], Optional[str]]:
-    """Start floating IP failover by attaching the floating IP to the local VNI.
+    """Start floating IP failover by attaching FIP to the local VNI.
+
+    Identifies which VNI (vni_id_1 or vni_id_2) is local to this instance,
+    removes the FIP from the remote VNI, and attaches it to the local VNI.
 
     Args:
         vpc_url (str): IBM Cloud VPC regional URL
-        vni_id_1 (str): First Virtual Network Interface ID
-        vni_id_2 (str): Second Virtual Network Interface ID
-        fip_id (str): Floating IP ID to attach
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
+        vni_id_1 (str): First Virtual Network Interface ID (UUID)
+        vni_id_2 (str): Second Virtual Network Interface ID (UUID)
+        fip_id (str): Floating IP ID (UUID) to attach
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from environment).
 
     Returns:
-        Tuple[Optional[str], Optional[str]]: Tuple containing floating IP ID and IP address, or (None, None) if not found
+        Tuple[Optional[str], Optional[str]]: Tuple containing:
+            - Floating IP ID now attached to this instance (or None)
+            - Floating IP address now attached to this instance (or None)
 
     Raises:
-        ApiException: If there is an error attaching the floating IP or accessing metadata
+        ApiException: If VNI metadata is unavailable, FIP operations fail, or authentication fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
@@ -1547,16 +1682,20 @@ def fail_over_floating_ip_start(vpc_url: str, vni_id_1: str, vni_id_2: str, fip_
     return fail_over_get_attached_fip(api_key)
 
 def fail_over_get_attached_fip(api_key: str) -> Tuple[Optional[str], Optional[str]]:
-    """Get attached floating IP information from instance metadata.
+    """Get the first attached floating IP from instance network interfaces.
+
+    Queries instance metadata to find the first floating IP attached to any network interface on this instance.
 
     Args:
         api_key (str): IBM Cloud API key
 
     Returns:
-        Tuple[Optional[str], Optional[str]]: Tuple containing floating IP ID and IP address, or (None, None) if not found
+        Tuple[Optional[str], Optional[str]]: Tuple containing:
+            - Floating IP ID of first attached FIP (or None if no FIP attached)
+            - Floating IP address of first attached FIP (or None if no FIP attached)
 
     Raises:
-        ApiException: If there is an error accessing instance metadata
+        ApiException: If instance metadata is unavailable or authentication fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key
@@ -1581,31 +1720,72 @@ def fail_over_cr_vip(
     vpc_id: str = "",
     zone_map: str = "",
 ) -> str:
-    """Execute custom route VIP failover.
+    """Execute Custom Route (CR) VIP failover operation.
+
+    Performs a complete custom route failover with VIP address management:
+    1. Determines which node is local (ext_ip_1 or ext_ip_2)
+    2. Updates VPC routes to point to this node (SET command)
+    3. Assigns VIP addresses to local network interface (SET command)
+    4. Removes VIP addresses from local interface (UNSET command)
+
+    Supports both metadata-based and explicit zone configuration via zone_map.
+
+    Authentication Order:
+        The function attempts authentication in the following order:
+        1. iam_token (if provided)
+        2. api_key (if provided)
+        3. Trusted profile from instance metadata service
+
+    Power Virtual Server Usage:
+        On Power Virtual Server, this library does NOT connect to the Power metadata
+        service. The caller (e.g., Pacemaker resource agent or wrapper script) must:
+        1. Connect to the Power metadata service and extract the identity token
+        2. Exchange the identity token for an IAM access token
+        3. Pass the IAM access token as iam_token (directly or as @/path/to/file)
+
+        The library uses the token only as a bearer token for the VPC API. It does
+        not accept raw identity tokens (which the VPC API rejects) and does not
+        refresh tokens. Since IAM access tokens are short-lived, long-running
+        processes should use the @/path/to/file form and rewrite the file before
+        token expiration. The file is re-read on every request.
+
+        The caller must also supply vpc_id and zone_map, as there is no VPC instance
+        metadata to read them from. The Power host's ext_ip_1 or ext_ip_2 must be
+        assigned to it so the library can pick its entry from zone_map.
 
     Args:
-        cmd (str): Command to execute - 'SET' to update routes and assign VIPs, 'GET' to retrieve current next hop, or 'UNSET' to remove VIPs
-        vpc_url (str): IBM Cloud regional VPC URL
-        ext_ip_1 (str): IP address of the first VSI
-        ext_ip_2 (str): IP address of the second VSI
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
-        interface_name (str, optional): Local network interface to assign vip_addresses to. Defaults to "".
-        vip_addresses (str, optional): Comma-separated VIP addresses to assign locally. Defaults to "".
-        iam_token (str, optional): IAM access token, or '@/path/to/file' holding one, for hosts
-            without the VPC instance metadata service. A file is re-read on every request.
-            Takes precedence over api_key. Defaults to "".
-        vpc_id (str, optional): ID of the VPC that owns the routing tables. Read from the
-            instance metadata when empty. Defaults to "".
-        zone_map (str, optional): Zone of each node, as 'ip1:zone1;ip2:zone2'. The keys must
-            be ext_ip_1 and/or ext_ip_2, and the entry for this node is used. The zone is read
-            from the instance metadata when empty. Defaults to "".
+        cmd (str): Command to execute:
+            - 'SET': Update routes and assign VIPs to local interface
+            - 'GET': Retrieve current next hop without making changes
+            - 'UNSET': Remove VIPs from local interface (no route update)
+        vpc_url (str): IBM Cloud regional VPC URL (e.g., "https://us-south.iaas.cloud.ibm.com")
+        ext_ip_1 (str): IP address of the first VSI (must be assigned to one of the two nodes)
+        ext_ip_2 (str): IP address of the second VSI (must be assigned to one of the two nodes)
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from API_KEY environment variable).
+        interface_name (str, optional): Local network interface to assign vip_addresses to (e.g., "eth0").
+            Required when vip_addresses is specified. Defaults to empty string.
+        vip_addresses (str, optional): Comma-separated VIP addresses to assign locally (e.g., "10.0.0.100,10.0.0.101").
+            When empty, all routes matching ext_ip_1/ext_ip_2 are managed (legacy behavior).
+            Defaults to empty string.
+        iam_token (str, optional): IAM access token, or '@/path/to/file' holding one. When using the
+            @/path/to/file format, the file is re-read on every request, allowing
+            long-running processes to refresh tokens by rewriting the file before
+            expiration. Takes precedence over api_key. Use for hosts without VPC
+            instance metadata service. Defaults to empty string.
+        vpc_id (str, optional): ID of the VPC that owns the routing tables. Read from instance metadata
+            when empty. Defaults to empty string.
+        zone_map (str, optional): Zone of each node, as 'ip1:zone1;ip2:zone2'. The keys must be ext_ip_1
+            and/or ext_ip_2. The entry for this node (identified by local IP) is used.
+            When empty, zone is read from instance metadata. Required for SET command
+            if instance metadata is unavailable. Defaults to empty string.
 
     Returns:
-        str: Next hop IP address
+        str: Next hop IP address after the operation
 
     Raises:
-        ApiException: If there is an error during the failover operation or accessing metadata,
-            or if zone_map is malformed
+        ApiException: If required parameters are missing, zone_map is malformed,
+            VPC API requests fail, authentication fails, or metadata is unavailable
+        CalledProcessError: If VIP address assignment/removal fails (SET/UNSET commands)
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
@@ -1632,18 +1812,24 @@ def fail_over_cr_vip(
     return next_hop
 
 def fail_over_check_next_hop_internet_ingress(next_hop_ip: str, vpc_url: str = "", api_key: str = "") -> bool:
-    """Check if a specific next hop IP is used in the internet ingress routing table.
+    """Check if a specific next hop IP is used in internet ingress routing tables.
+
+    Searches all internet ingress routing tables to determine if any route
+    currently uses the specified next hop IP. Useful for verifying failover
+    state or determining which node is currently active for internet traffic.
+
+    Requires VPC instance metadata service to be enabled to retrieve VPC ID.
 
     Args:
-        next_hop_ip (str): The next hop IP address to check for
-        vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to "".
-        api_key (str, optional): IBM Cloud API key. Defaults to "".
+        next_hop_ip (str): The next hop IP address to search for
+        vpc_url (str, optional): IBM Cloud VPC regional URL. Defaults to empty string (read from VPC_URL environment variable).
+        api_key (str, optional): IBM Cloud API key. Defaults to empty string (read from API_KEY environment variable).
 
     Returns:
-        bool: True if the next hop IP is found in the internet ingress routing table, False otherwise
+        bool: True if the next hop IP is found in any internet ingress routing table, False otherwise
 
     Raises:
-        ApiException: If there is an error checking the routing tables
+        ApiException: If metadata service is unavailable, routing table access fails, or authentication fails
     """
     ha_fail_over = HAFailOver(
         api_key=api_key,
