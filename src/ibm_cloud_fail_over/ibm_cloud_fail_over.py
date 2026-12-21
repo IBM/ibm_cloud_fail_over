@@ -27,7 +27,9 @@ from re import search
 from socket import create_connection, timeout
 from subprocess import CalledProcessError, run
 from sys import argv, stderr
+from time import sleep
 from typing import Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 class ApiException(Exception):
     """Exception raised for API-related errors.
@@ -95,6 +97,8 @@ class HAFailOver():
     local_ip = ""
     interface_name = ""
     vip_addresses: list[str] = []
+    BIND_RETRIES = 5
+    BIND_RETRY_DELAY = 1.0
     DEBUG = False
     #DEBUG = True
 
@@ -1310,6 +1314,362 @@ class HAFailOver():
         except Exception as e:
             self.logger(f"Unexpected error: {e}")
             raise ApiException(f"Unexpected error: {e}") from e
+
+    # ------------------------------------------------------------------
+    # Secondary IP (reserved IP) move between Virtual Network Interfaces
+    # ------------------------------------------------------------------
+
+    def _vpc_query(self) -> str:
+        """Return the version/generation query string used by VPC API calls."""
+        return f"version={self.API_VERSION}&generation=2"
+
+    def _list_collection(self, path: str, key: str) -> list:
+        """List every item of a paginated VPC API collection.
+
+        Args:
+            path (str): Collection path, without query string
+            key (str): Name of the list in each page, for example 'ips'
+
+        Returns:
+            list: All items of every page
+
+        Raises:
+            ApiException: If a page cannot be read
+        """
+        items: list = []
+        next_path: Optional[str] = f"{path}?{self._vpc_query()}&limit=100"
+        seen: set = set()
+        while next_path and next_path not in seen:
+            seen.add(next_path)
+            page = self._make_api_request("GET", next_path)
+            items.extend(page.get(key, []))
+            href = (page.get("next") or {}).get("href", "")
+            next_path = None
+            if href:
+                parts = urlsplit(href)
+                query = parts.query
+                if "version=" not in query:
+                    query = f"{query}&{self._vpc_query()}" if query else self._vpc_query()
+                next_path = f"{parts.path}?{query}"
+        return items
+
+    def get_vni(self, vni_id: str) -> dict:
+        """Get a virtual network interface.
+
+        Args:
+            vni_id (str): Virtual network interface ID
+
+        Returns:
+            dict: The virtual network interface
+
+        Raises:
+            ApiException: If the VNI cannot be read
+        """
+        return self._make_api_request("GET", f"/v1/virtual_network_interfaces/{vni_id}?{self._vpc_query()}")
+
+    def get_vni_ips(self, vni_id: str) -> dict[str, str]:
+        """Get the reserved IPs bound to a virtual network interface.
+
+        Args:
+            vni_id (str): Virtual network interface ID
+
+        Returns:
+            dict[str, str]: Normalized IP address to reserved IP ID
+
+        Raises:
+            ApiException: If the IPs cannot be listed
+        """
+        ips = self._list_collection(f"/v1/virtual_network_interfaces/{vni_id}/ips", "ips")
+        return {self._normalize_ip(ip["address"]): ip["id"] for ip in ips if ip.get("address")}
+
+    def _get_subnet_reserved_ips(self, subnet_id: str) -> dict[str, dict]:
+        """Get the reserved IPs of a subnet, keyed by normalized address.
+
+        Args:
+            subnet_id (str): Subnet ID
+
+        Returns:
+            dict[str, dict]: Normalized IP address to reserved IP
+
+        Raises:
+            ApiException: If the reserved IPs cannot be listed
+        """
+        reserved_ips = self._list_collection(f"/v1/subnets/{subnet_id}/reserved_ips", "reserved_ips")
+        return {self._normalize_ip(rip["address"]): rip for rip in reserved_ips if rip.get("address")}
+
+    def _get_vni_zone(self, vni: dict) -> str:
+        """Get the zone of a virtual network interface.
+
+        Uses the VNI's own zone when the API returns it, else the zone of its subnet.
+
+        Args:
+            vni (dict): Virtual network interface, as get_vni returns it
+
+        Returns:
+            str: Zone name
+
+        Raises:
+            ApiException: If the zone cannot be determined
+        """
+        zone = (vni.get("zone") or {}).get("name", "")
+        if not zone:
+            subnet_id = (vni.get("subnet") or {}).get("id", "")
+            if subnet_id:
+                subnet = self._make_api_request("GET", f"/v1/subnets/{subnet_id}?{self._vpc_query()}")
+                zone = (subnet.get("zone") or {}).get("name", "")
+        if not zone:
+            raise ApiException(f"Cannot determine the zone of virtual network interface {vni.get('id', '')}")
+        return zone
+
+    def _check_vni_pair(self, vni_src_id: str, vni_tgt_id: str) -> Tuple[dict, dict]:
+        """Read both VNIs and check that a reserved IP can move between them.
+
+        Both VNIs must be in the same zone and in the same subnet, since a
+        reserved IP belongs to one subnet and a subnet to one zone.
+
+        Args:
+            vni_src_id (str): Source VNI ID
+            vni_tgt_id (str): Target VNI ID
+
+        Returns:
+            Tuple[dict, dict]: The source and target VNIs
+
+        Raises:
+            ApiException: If the VNIs are the same, in different zones or in different subnets
+        """
+        if vni_src_id == vni_tgt_id:
+            raise ApiException("vni_src and vni_tgt must be different virtual network interfaces")
+        vni_src = self.get_vni(vni_src_id)
+        vni_tgt = self.get_vni(vni_tgt_id)
+        zone_src = self._get_vni_zone(vni_src)
+        zone_tgt = self._get_vni_zone(vni_tgt)
+        self.logger(f"VNI src {vni_src_id} zone {zone_src}, VNI tgt {vni_tgt_id} zone {zone_tgt}")
+        if zone_src != zone_tgt:
+            raise ApiException(
+                f"vni_src {vni_src_id} is in zone {zone_src} and vni_tgt {vni_tgt_id} is in zone {zone_tgt}: "
+                "secondary IPs can only move between VNIs in the same zone")
+        subnet_src = (vni_src.get("subnet") or {}).get("id", "")
+        subnet_tgt = (vni_tgt.get("subnet") or {}).get("id", "")
+        if not subnet_src or subnet_src != subnet_tgt:
+            raise ApiException(
+                f"vni_src {vni_src_id} (subnet {subnet_src}) and vni_tgt {vni_tgt_id} (subnet {subnet_tgt}) "
+                "must be in the same subnet")
+        return vni_src, vni_tgt
+
+    def _set_reserved_ip_auto_delete(self, subnet_id: str, reserved_ip_id: str, auto_delete: bool) -> None:
+        """Set auto_delete on a reserved IP.
+
+        A reserved IP with auto_delete true is deleted when it is unbound, so it
+        must be turned off before the IP is unbound from the source VNI.
+
+        Args:
+            subnet_id (str): Subnet ID
+            reserved_ip_id (str): Reserved IP ID
+            auto_delete (bool): New value
+
+        Raises:
+            ApiException: If the update fails
+        """
+        self._make_api_request(
+            "PATCH",
+            f"/v1/subnets/{subnet_id}/reserved_ips/{reserved_ip_id}?{self._vpc_query()}",
+            headers={'Content-Type': 'application/merge-patch+json'},
+            body=dumps({"auto_delete": auto_delete})
+        )
+
+    def _bind_vni_ip(self, vni_id: str, reserved_ip_id: str) -> None:
+        """Bind a reserved IP to a VNI, retrying while the unbind settles.
+
+        Args:
+            vni_id (str): Virtual network interface ID
+            reserved_ip_id (str): Reserved IP ID
+
+        Raises:
+            ApiException: If the bind still fails after BIND_RETRIES attempts
+        """
+        for attempt in range(1, self.BIND_RETRIES + 1):
+            try:
+                self._make_api_request(
+                    "PUT", f"/v1/virtual_network_interfaces/{vni_id}/ips/{reserved_ip_id}?{self._vpc_query()}")
+                return
+            except ApiException as e:
+                self.logger(f"Bind of reserved IP {reserved_ip_id} to VNI {vni_id} failed (attempt {attempt}): {e}")
+                if attempt == self.BIND_RETRIES:
+                    raise
+                sleep(self.BIND_RETRY_DELAY)
+
+    def _unbind_vni_ip(self, vni_id: str, reserved_ip_id: str) -> None:
+        """Unbind a reserved IP from a VNI.
+
+        Args:
+            vni_id (str): Virtual network interface ID
+            reserved_ip_id (str): Reserved IP ID
+
+        Raises:
+            ApiException: If the unbind fails
+        """
+        self._make_api_request(
+            "DELETE", f"/v1/virtual_network_interfaces/{vni_id}/ips/{reserved_ip_id}?{self._vpc_query()}")
+
+    def get_moved_vni_ips(self, vni_tgt_id: str, ip_addresses: list[str]) -> list[str]:
+        """Return which of ip_addresses are bound to the target VNI.
+
+        Args:
+            vni_tgt_id (str): Target VNI ID
+            ip_addresses (list[str]): IP addresses to check
+
+        Returns:
+            list[str]: Normalized addresses of ip_addresses bound to the target VNI, in input order
+        """
+        bound = self.get_vni_ips(vni_tgt_id)
+        return [ip for ip in ip_addresses if ip in bound]
+
+    def move_vni_ips(self, vni_src_id: str, vni_tgt_id: str, ip_addresses: list[str]) -> list[str]:
+        """Move secondary IPs from the source VNI to the target VNI.
+
+        Idempotent: an IP already bound to the target is left alone, an IP on
+        the source is unbound from it (after turning auto_delete off so the
+        reserved IP survives) and bound to the target, and an IP bound to
+        neither is looked up in the subnet and bound to the target.
+
+        Args:
+            vni_src_id (str): Source VNI ID
+            vni_tgt_id (str): Target VNI ID
+            ip_addresses (list[str]): Normalized IP addresses to move
+
+        Returns:
+            list[str]: Addresses bound to the target VNI afterwards, in input order
+
+        Raises:
+            ApiException: If the VNIs are not in the same zone and subnet, an IP is
+                a primary IP, is not reserved in the subnet, is bound to another
+                resource, or an API call fails
+        """
+        if not ip_addresses:
+            raise ApiException("At least one IP address to move is required")
+        vni_src, vni_tgt = self._check_vni_pair(vni_src_id, vni_tgt_id)
+        subnet_id = vni_src["subnet"]["id"]
+
+        primaries = {self._normalize_ip(vni["primary_ip"]["address"])
+                     for vni in (vni_src, vni_tgt) if (vni.get("primary_ip") or {}).get("address")}
+        for ip in ip_addresses:
+            if ip in primaries:
+                raise ApiException(f"{ip} is the primary IP of a VNI and cannot be moved")
+
+        src_ips = self.get_vni_ips(vni_src_id)
+        tgt_ips = self.get_vni_ips(vni_tgt_id)
+        subnet_ips: Optional[dict[str, dict]] = None
+
+        for ip in ip_addresses:
+            if ip in tgt_ips:
+                self.logger(f"{ip} already bound to VNI {vni_tgt_id}, nothing to do")
+                continue
+            if ip in src_ips:
+                reserved_ip_id = src_ips[ip]
+                self.logger(f"Moving {ip} ({reserved_ip_id}) from VNI {vni_src_id} to VNI {vni_tgt_id}")
+                self._set_reserved_ip_auto_delete(subnet_id, reserved_ip_id, False)
+                self._unbind_vni_ip(vni_src_id, reserved_ip_id)
+            else:
+                if subnet_ips is None:
+                    subnet_ips = self._get_subnet_reserved_ips(subnet_id)
+                reserved_ip = subnet_ips.get(ip)
+                if reserved_ip is None:
+                    raise ApiException(f"{ip} is not a reserved IP of subnet {subnet_id}")
+                target_id = (reserved_ip.get("target") or {}).get("id", "")
+                if target_id and target_id not in (vni_src_id, vni_tgt_id):
+                    raise ApiException(f"{ip} is bound to another resource ({target_id}) and cannot be moved")
+                reserved_ip_id = reserved_ip["id"]
+                self.logger(f"Binding unbound {ip} ({reserved_ip_id}) to VNI {vni_tgt_id}")
+            self._bind_vni_ip(vni_tgt_id, reserved_ip_id)
+            tgt_ips[ip] = reserved_ip_id
+
+        return [ip for ip in ip_addresses if ip in tgt_ips]
+
+def _parse_ip_list(ip_addresses: str) -> Tuple[list[str], list[str]]:
+    """Split a comma-separated IP list.
+
+    Each entry is an address, optionally with a prefix for the OS interface
+    (for example 10.240.0.20/24). The prefix is ignored by the VPC API.
+
+    Args:
+        ip_addresses (str): Comma-separated entries
+
+    Returns:
+        Tuple[list[str], list[str]]: Normalized unique addresses, and the entries
+            as given (for the OS interface)
+
+    Raises:
+        ApiException: If an entry is not a valid IP address
+    """
+    addresses: list[str] = []
+    entries: list[str] = []
+    for entry in (e.strip() for e in ip_addresses.split(',')):
+        if not entry:
+            continue
+        address = HAFailOver._normalize_ip(entry.split('/')[0])  # pylint: disable=protected-access
+        if address not in addresses:
+            addresses.append(address)
+            entries.append(entry)
+    return addresses, entries
+
+def fail_over_move_vip(
+    cmd: str,
+    vpc_url: str,
+    vni_src: str,
+    vni_tgt: str,
+    ip_addresses: str,
+    api_key: str = "",
+    iam_token: str = "",
+    interface_name: str = "",
+) -> list[str]:
+    """Move secondary IPs from one virtual network interface to another.
+
+    Both VNIs must be in the same zone and the same subnet.
+
+    Args:
+        cmd (str): 'SET' to move the IPs to vni_tgt (and add them to interface_name),
+            'GET' to list which of the IPs are bound to vni_tgt, or 'UNSET' to remove
+            them from interface_name only (no VPC change)
+        vpc_url (str): IBM Cloud regional VPC URL
+        vni_src (str): ID of the VNI the IPs move from
+        vni_tgt (str): ID of the VNI the IPs move to
+        ip_addresses (str): Comma-separated IP addresses to move. An entry may carry a
+            prefix for the OS interface, e.g. 10.240.0.20/24
+        api_key (str, optional): IBM Cloud API key. Defaults to "".
+        iam_token (str, optional): IAM access token, or '@/path/to/file' holding one.
+            Takes precedence over api_key. Defaults to "".
+        interface_name (str, optional): Local network interface to add/remove the IPs on.
+            Defaults to "" (no OS change).
+
+    Returns:
+        list[str]: Addresses of ip_addresses bound to vni_tgt ([] for UNSET)
+
+    Raises:
+        ApiException: If cmd is unknown, the VNIs are not in the same zone and subnet,
+            an IP cannot be moved, or an API call fails
+    """
+    if cmd not in ("SET", "GET", "UNSET"):
+        raise ApiException(f"Unknown command '{cmd}', expected SET, GET or UNSET")
+    addresses, entries = _parse_ip_list(ip_addresses)
+    if not addresses:
+        raise ApiException("Please!!! provide ip_addresses")
+
+    ha_fail_over = HAFailOver()
+    ha_fail_over.vpc_url = vpc_url
+    ha_fail_over.apikey = api_key
+    ha_fail_over.iam_token = iam_token
+    ha_fail_over.interface_name = interface_name
+    ha_fail_over.vip_addresses = entries if interface_name else []
+
+    if cmd == "UNSET":
+        ha_fail_over._update_os_iface_vip_addresses("UNSET")  # pylint: disable=protected-access
+        return []
+    if cmd == "GET":
+        return ha_fail_over.get_moved_vni_ips(vni_tgt, addresses)
+
+    moved = ha_fail_over.move_vni_ips(vni_src, vni_tgt, addresses)
+    ha_fail_over._update_os_iface_vip_addresses("SET")  # pylint: disable=protected-access
+    return moved
 
 def get_next_hop_for_par(range_id: str, vpc_url: str = "", api_key: str = "",
                         api_version: str = "2026-06-01", maturity: Optional[str] = None,

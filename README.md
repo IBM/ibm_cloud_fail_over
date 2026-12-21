@@ -7,6 +7,7 @@ IBM Cloud Fail Over is a Python module designed to automate failover processes f
 - [`ibm-cloud-vpc-cr-vip`](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/ibm-cloud-vpc-cr-vip.in) — Custom Route VIP failover (same AZ and cross-AZ)
 - [`ibm-cloud-vpc-move-fip`](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/ibm-cloud-vpc-move-fip.in) — Floating IP failover (single AZ)
 - [`ibm-cloud-vpc-move-par`](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/ibm-cloud-vpc-move-par.in) — Public Address Range (PAR) failover
+- `ibm-cloud-vpc-move-vip` — Secondary IP failover between two VNIs (single AZ), backed by [`fail_over_move_vip`](#fail_over_move_vip)
 
 The module provides essential functions to manage IBM Cloud VPC failover scenarios effectively, ensuring high availability and reliability.
 
@@ -19,6 +20,7 @@ The module provides essential functions to manage IBM Cloud VPC failover scenari
   - **Custom Route VIP — Active/Passive Same AZ**: Moves a VPC custom route next-hop to the active VSI within the same Availability Zone.
   - **Custom Route VIP — Cross/Multi-AZ**: Moves a VPC custom route next-hop across Availability Zones to the active VSI.
   - **Floating IP Failover (Single AZ)**: Moves a Floating IP between VNIs within a single Availability Zone.
+  - **Secondary IP Failover (Single AZ)**: Moves one or more secondary IPs (subnet reserved IPs) from one VNI to another VNI in the same zone and subnet.
   - **Public Address Range (PAR) Failover**: Updates the target zone of a Public Address Range to match the active VSI's Availability Zone.
 - **Easy Configuration and Deployment**: Minimal parameters per function; designed to drop into existing Pacemaker OCF resource agent scripts.
 - **Trusted Profile IAM or API Key Authentication**: Supports keyless authentication via IBM Cloud Instance Metadata Trusted Profiles, with optional fallback to an explicit IBM Cloud API key.
@@ -351,6 +353,52 @@ print(next_hop)
 - The function automatically retrieves the public address range's CIDR and searches for it in the internet ingress routing table
 - Uses prefix matching if no exact CIDR match is found, falling back to the default route (0.0.0.0/0) if needed
 - Requires the same instance metadata service and trusted profile setup as other functions
+
+#### `fail_over_move_vip`
+
+This function moves one or more secondary IPs from a source VNI to a target VNI. Each secondary IP is a reserved IP of the VNIs' subnet.
+
+**Usage:**
+
+```python
+from ibm_cloud_fail_over import fail_over_move_vip
+
+moved = fail_over_move_vip(
+    cmd='SET',
+    vpc_url='IBM Cloud VPC regional URL',
+    vni_src='ID of the VNI the IPs move from',
+    vni_tgt='ID of the VNI the IPs move to',
+    ip_addresses='10.240.0.20,10.240.0.21',
+    api_key='Optional: API key',
+    interface_name='eth0',  # Optional: also add the IPs to this local interface
+)
+print(moved)  # ['10.240.0.20', '10.240.0.21']
+```
+
+**Parameters:**
+
+| Parameter        | Type       | Description                                                                                                         |
+|------------------|------------|---------------------------------------------------------------------------------------------------------------------|
+| `cmd`            | str        | `SET` moves the IPs to `vni_tgt` (and adds them to `interface_name`), `GET` lists which IPs are bound to `vni_tgt`, `UNSET` removes them from `interface_name` only. |
+| `vpc_url`        | str (url)  | IBM Cloud VPC regional URL.                                                                                         |
+| `vni_src`        | str (id)   | ID of the VNI the IPs move from.                                                                                    |
+| `vni_tgt`        | str (id)   | ID of the VNI the IPs move to.                                                                                      |
+| `ip_addresses`   | str        | Comma-separated IP addresses to move. An entry may carry a prefix for the OS interface, e.g. `10.240.0.20/24`.     |
+| `api_key`        | str        | Optional: IBM Cloud API key (defaults to "").                                                                       |
+| `iam_token`      | str        | Optional: IAM access token, or `@/path/to/file` holding one. Takes precedence over `api_key` (defaults to "").      |
+| `interface_name` | str        | Optional: local interface to add (`SET`) or remove (`UNSET`) the IPs on. No OS change when empty (defaults to ""). |
+
+**Returns:**
+
+- `list[str]`: The addresses of `ip_addresses` bound to `vni_tgt` (`[]` for `UNSET`).
+
+**Notes:**
+
+- `vni_src` and `vni_tgt` must be in the **same zone** and the **same subnet**; otherwise `ApiException` is raised before anything changes.
+- `SET` is idempotent: an IP already on `vni_tgt` is skipped, an IP on `vni_src` is unbound from it and bound to `vni_tgt`, and an unbound reserved IP of the subnet is bound to `vni_tgt`.
+- Before unbinding an IP, `auto_delete` of the reserved IP is set to `false`, so the IP is not deleted when it leaves `vni_src`. It stays `false` afterwards.
+- A VNI's primary IP, an IP that is not a reserved IP of the subnet, and an IP bound to another resource are rejected.
+- The instance metadata service is not needed when `api_key` or `iam_token` is given.
 
 #### `fail_over_check_next_hop_internet_ingress`
 
