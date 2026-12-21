@@ -8,6 +8,7 @@ from .ibm_cloud_fail_over import (
     fail_over_floating_ip_start,
     fail_over_floating_ip_stop,
     fail_over_get_attached_fip,
+    fail_over_move_vip,
     fail_over_public_address_range,
     get_next_hop_for_par,
 )
@@ -20,6 +21,7 @@ __all__ = [
     'fail_over_floating_ip_start',
     'fail_over_floating_ip_stop',
     'fail_over_get_attached_fip',
+    'fail_over_move_vip',
     'fail_over_public_address_range',
     'get_next_hop_for_par',
 ]
